@@ -105,7 +105,7 @@ export const SignIn = () => {
             </select>
             <input
               type="tel"
-              placeholder="XXXXX XXXXX"
+              placeholder="XXX-XXX-XXXX"
               value={phoneNumber}
               onChange={(e) => setPhoneNumber(e.target.value)}
               required
