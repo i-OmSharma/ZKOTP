@@ -1,18 +1,5 @@
-/**
- * transaction.ts
- *
- * Uses otpId-based OTP for transaction verification.
- * The otpId is returned to the frontend and passed back on verify.
- *
- * Changes from original:
- * - publishOTPDelivery instead of direct email publish
- * - createOTP / verifyOTP instead of raw Redis string ops
- * - checkVerifyRateLimit wraps verify endpoint
- * - Fixed _id.toString() TypeScript issue
- */
-
 import TryCatch from "../config/TryCatch.js";
-import { redisClient } from "../index.js";
+import { redis } from "../config/upstashRedis.js";
 import { User, type IUser } from "../model/User.js";
 import type { AuthenticatedRequest } from "../middleware/isAuth.js";
 import type { Request, Response } from "express";
@@ -21,9 +8,11 @@ import mongoose from "mongoose";
 import { Transaction } from "../model/Transaction.js";
 import { analytics } from "./user.js";
 import {
-  createOTP,
-  verifyOTP,
-  getOTPRecord,
+  generateOTP,
+  createChallenge,
+  verifyChallenge,
+  isJtiUsed,
+  markJtiUsed,
   isOnResendCooldown,
   setResendCooldown,
 } from "../services/otpService.js";
@@ -36,7 +25,6 @@ import {
   extractClientIP,
 } from "../services/securityService.js";
 
-// ─── Types ─────────────────────────────────────────────────────────────────────
 interface ITempTransactionData {
   senderId:               string;
   recipientId:            string;
@@ -68,7 +56,6 @@ export const initiateTransaction = TryCatch(
 
     const clientIP = extractClientIP(req as any);
 
-    // ── Fetch sender ────────────────────────────────────────────────────────
     const senderUser = await User.findById<IUser>(sender._id);
     if (!senderUser) return res.status(404).json({ message: "Sender not found" });
 
@@ -76,29 +63,24 @@ export const initiateTransaction = TryCatch(
       return res.status(400).json({ message: "Insufficient balance" });
     }
 
-    // ── Unknown location detection (unchanged from original) ───────────────
-    const ipKey   = `user:lastip:${senderUser._id.toString()}`;
-    const lastIp  = await redisClient.get(ipKey);
+    const ipKey          = `user:lastip:${senderUser._id.toString()}`;
+    const lastIp         = await redis.get<string>(ipKey);
     const isUnknownLocation = lastIp !== null && lastIp !== clientIP;
 
     const LARGE_AMOUNT = 701;
-    let otpTTL: number;
-    if (isUnknownLocation)              otpTTL = 60;
-    else if (transactionAmount >= LARGE_AMOUNT) otpTTL = 30;
-    else                                otpTTL = 300;
+    let ttlSeconds: number;
+    if (isUnknownLocation)                        ttlSeconds = 60;
+    else if (transactionAmount >= LARGE_AMOUNT)   ttlSeconds = 30;
+    else                                          ttlSeconds = 300;
 
     const expiryText =
-      otpTTL === 30  ? "30 seconds" :
-      otpTTL === 60  ? "1 minute"   : "5 minutes";
+      ttlSeconds === 30 ? "30 seconds" :
+      ttlSeconds === 60 ? "1 minute"   : "5 minutes";
 
-    // ── Password verify ─────────────────────────────────────────────────────
     const isPasswordValid = await bcrypt.compare(password, senderUser.password);
     if (!isPasswordValid) return res.status(401).json({ message: "Incorrect password" });
 
-    // ── Fetch recipient ─────────────────────────────────────────────────────
-    const recipientUser = await User.findOne<IUser>({
-      accountNumber: recipientAccountNumber,
-    });
+    const recipientUser = await User.findOne<IUser>({ accountNumber: recipientAccountNumber });
     if (!recipientUser) {
       return res.status(404).json({ message: "Recipient account not found" });
     }
@@ -107,7 +89,6 @@ export const initiateTransaction = TryCatch(
       return res.status(400).json({ message: "Cannot transfer to self" });
     }
 
-    // ── Resend cooldown ─────────────────────────────────────────────────────
     const cooldown = await isOnResendCooldown(senderUser._id.toString(), "transaction");
     if (cooldown.blocked) {
       return res.status(429).json({
@@ -116,10 +97,7 @@ export const initiateTransaction = TryCatch(
       });
     }
 
-    // ── Generate OTP + store transaction data ───────────────────────────────
-    const transactionId       = generateTransactionId();
-    const transactionDetailKey = `transaction:${transactionId}`;
-
+    const transactionId = generateTransactionId();
     const txData: ITempTransactionData = {
       senderId:               senderUser._id.toString(),
       recipientId:            recipientUser._id.toString(),
@@ -127,60 +105,46 @@ export const initiateTransaction = TryCatch(
       recipientAccountNumber,
     };
 
-    const channels   = resolveChannels(senderUser.phoneNumber ?? undefined, false);
-    const { otpId, plainOtp } = await createOTP(
-      senderUser._id.toString(),
-      senderUser.email,
-      channels,
-      "transaction",
-      otpTTL
-    );
+    const channels = resolveChannels(senderUser.phoneNumber ?? undefined, false);
+    const channel  = channels[0];
 
-    // Store temp transaction data alongside OTP TTL
-    await redisClient.set(
-      transactionDetailKey,
-      JSON.stringify({ ...txData, otpId }),
-      { EX: otpTTL }
+    const otp = generateOTP();
+    const challengeToken = await createChallenge({
+      userId:     senderUser._id.toString(),
+      purpose:    "transaction",
+      otp,
+      channel,
+      ttlSeconds,
+      context: { amount: transactionAmount, recipientAccountNumber, transactionId },
+    });
+
+    await redis.set(
+      `transaction:${transactionId}`,
+      JSON.stringify(txData),
+      { ex: ttlSeconds }
     );
 
     await setResendCooldown(senderUser._id.toString(), "transaction");
 
-    // ── Publish (consumer handles retry/fallback) ───────────────────────────
-    const published = await publishOTPDelivery({
-      otpId,
-      email:            senderUser.email,
-      phone:            senderUser.phoneNumber ?? undefined,
-      otp:              plainOtp,
-      subject:          "Transaction OTP — SecOTP",
-      body:             `Your OTP for transferring ₹${transactionAmount} to account ${recipientAccountNumber} is ${plainOtp}. Valid for ${expiryText}. Do NOT share this.`,
-      channels,
-      currentChannelIndex: 0,
-      retryCount:       0,
-      userName:         senderUser.name,
-      context:          "transaction",
-      amount:           transactionAmount,
-      recipientAccount: recipientAccountNumber,
+    await publishOTPDelivery({
+      otp,
+      channel,
+      recipient: { email: senderUser.email, phoneNumber: senderUser.phoneNumber ?? undefined },
+      purpose:   "transaction",
     });
 
-    if (!published) {
-      await redisClient.del(transactionDetailKey);
-      return res.status(500).json({ message: "Failed to send OTP. Please try again." });
-    }
-
-    // ── Analytics ───────────────────────────────────────────────────────────
     analytics.totalOTPGenerated += 1;
     const today = new Date().toLocaleDateString("en-US", { weekday: "short" });
     analytics.dailyOTPData[today] = (analytics.dailyOTPData[today] ?? 0) + 1;
 
-    // Update last IP
-    await redisClient.set(ipKey, clientIP, { EX: 60 * 60 * 24 * 7 });
+    await redis.set(ipKey, clientIP, { ex: 60 * 60 * 24 * 7 });
 
     return res.status(200).json({
-      message: `OTP sent to your ${channels[0]}. Verify to complete transaction.`,
-      otpId,           // ← frontend sends this back on verify
+      message:         `OTP sent to your ${channel}. Verify to complete transaction.`,
+      challengeToken,
       transactionId,
-      expirySeconds: otpTTL,
-      deliveryChannel: channels[0],
+      expirySeconds:   ttlSeconds,
+      deliveryChannel: channel,
     });
   }
 );
@@ -188,16 +152,15 @@ export const initiateTransaction = TryCatch(
 // ─── Verify Transaction OTP ────────────────────────────────────────────────────
 export const verifyTransactionOTP = TryCatch(
   async (req: AuthenticatedRequest, res: Response) => {
-    const { otpId, otp, transactionId } = req.body;
+    const { challengeToken, otp, transactionId } = req.body;
     const sender = req.user;
 
     if (!sender) return res.status(401).json({ message: "Not authenticated" });
 
-    if (!otpId || !otp || !transactionId) {
-      return res.status(400).json({ message: "otpId, otp, and transactionId are required" });
+    if (!challengeToken || !otp || !transactionId) {
+      return res.status(400).json({ message: "challengeToken, otp, and transactionId are required" });
     }
 
-    // ── Per-user rate limit ─────────────────────────────────────────────────
     const limit = await checkVerifyRateLimit(sender._id.toString());
     if (limit.blocked) {
       return res.status(429).json({
@@ -205,53 +168,42 @@ export const verifyTransactionOTP = TryCatch(
       });
     }
 
-    // ── Fetch + validate transaction data ───────────────────────────────────
-    const transactionDetailKey = `transaction:${transactionId}`;
-    const rawTx = await redisClient.get(transactionDetailKey);
-    if (!rawTx) {
+    const txData = await redis.get<ITempTransactionData>(`transaction:${transactionId}`);
+    if (!txData) {
       return res.status(400).json({
         message: "Transaction expired or not found. Please initiate again.",
       });
     }
 
-    const txData = JSON.parse(rawTx) as ITempTransactionData & { otpId: string };
+    const result = await verifyChallenge({
+      token:           challengeToken,
+      submittedOtp:    otp,
+      expectedPurpose: "transaction",
+    });
 
-    // Make sure the otpId matches what we stored for this transaction
-    if (txData.otpId !== otpId) {
-      return res.status(400).json({ message: "OTP ID mismatch. Please initiate again." });
-    }
-
-    // ── Verify OTP ───────────────────────────────────────────────────────────
-    const verifyResult = await verifyOTP(otpId, otp);
-
-    if (!verifyResult.ok) {
+    if (!result.valid) {
       analytics.failedAttempts += 1;
       const today = new Date().toLocaleDateString("en-US", { weekday: "short" });
       if (analytics.failedAttempts % 5 === 0) {
         analytics.blockedUsers += 1;
         analytics.blockedUserTrend[today] = (analytics.blockedUserTrend[today] ?? 0) + 1;
       }
-
-      const messages: Record<string, string> = {
-        not_found:    "OTP not found or expired.",
-        expired:      "OTP has expired. Please initiate the transaction again.",
-        max_attempts: "Too many failed attempts. Please initiate the transaction again.",
-        wrong_otp:    "Incorrect OTP.",
-      };
-
-      return res.status(400).json({ message: messages[verifyResult.reason] ?? "OTP verification failed." });
+      return res.status(401).json({ message: "Invalid or expired OTP" });
     }
 
-    // ── Authorization: sender must match OTP owner ──────────────────────────
+    const alreadyUsed = await isJtiUsed(result.jti!);
+    if (alreadyUsed) {
+      return res.status(401).json({ message: "Token already used" });
+    }
+
     if (txData.senderId !== sender._id.toString()) {
       return res.status(403).json({ message: "Unauthorized transaction attempt" });
     }
 
-    // Clean up transaction key
-    await redisClient.del(transactionDetailKey);
+    await markJtiUsed(result.jti!, result.exp!);
+    await redis.del(`transaction:${transactionId}`);
     analytics.totalVerified += 1;
 
-    // ── Atomic DB transaction ────────────────────────────────────────────────
     const session = await mongoose.startSession();
     session.startTransaction();
 
@@ -319,8 +271,8 @@ export const getTransactionHistory = TryCatch(
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
-      .populate("sender",    "email accountNumber")
-      .populate("recipient", "email accountNumber");
+      .populate("sender",    "name email accountNumber")
+      .populate("recipient", "name email accountNumber");
 
     return res.status(200).json({
       transactions,

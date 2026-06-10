@@ -2,7 +2,7 @@
  * useAuth.js
  *
  * Custom hook encapsulating OTP auth flow state:
- * - otpId persistence (localStorage fallback for page refresh)
+ * - challengeToken persistence (localStorage fallback for page refresh)
  * - Resend cooldown timer
  * - Loading / error state
  *
@@ -58,12 +58,12 @@ export function formatCountdown(seconds) {
 // ─── useOTPVerify ──────────────────────────────────────────────────────────────
 /**
  * @param {object} opts
- * @param {string} opts.otpId           - from login response or localStorage
+ * @param {string} opts.challengeToken           - from login response or localStorage
  * @param {boolean} [opts.isAdminLogin]
- * @param {Function} opts.verifyFn      - async (otpId, otp) => data
+ * @param {Function} opts.verifyFn      - async (challengeToken, otp) => data
  * @param {Function} opts.onSuccess     - called with verify response
  */
-export function useOTPVerify({ otpId, isAdminLogin, verifyFn, onSuccess }) {
+export function useOTPVerify({ challengeToken, isAdminLogin, verifyFn, onSuccess }) {
   const [loading,  setLoading]  = useState(false);
   const [error,    setError]    = useState("");
 
@@ -73,21 +73,21 @@ export function useOTPVerify({ otpId, isAdminLogin, verifyFn, onSuccess }) {
       setError("Please enter the OTP.");
       return;
     }
-    if (!otpId) {
+    if (!challengeToken) {
       setError("Session expired. Please sign in again.");
       return;
     }
 
     setLoading(true);
     try {
-      const data = await verifyFn(otpId, otp, isAdminLogin);
+      const data = await verifyFn(challengeToken, otp, isAdminLogin);
       onSuccess(data);
     } catch (err) {
       setError(err.message || "Verification failed.");
     } finally {
       setLoading(false);
     }
-  }, [otpId, isAdminLogin, verifyFn, onSuccess]);
+  }, [challengeToken, isAdminLogin, verifyFn, onSuccess]);
 
   return { loading, error, handleVerify, setError };
 }

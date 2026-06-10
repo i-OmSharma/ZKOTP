@@ -13,7 +13,7 @@ export function VerifyContactOverlay({ user, onComplete }) {
   const [verifyOtp,          setVerifyOtp]          = useState("");
   const [verifyError,        setVerifyError]        = useState("");
   const [verifyLoading,      setVerifyLoading]      = useState(false);
-  const [currentOtpId,       setCurrentOtpId]       = useState("");
+  const [currentChallengeToken, setCurrentChallengeToken] = useState("");
   const [sendingFor,         setSendingFor]         = useState(null); // "email" | "phone" | null
 
   const handleSendOTP = async (type) => {
@@ -22,7 +22,7 @@ export function VerifyContactOverlay({ user, onComplete }) {
     setSendingFor(type);
     try {
       const res = await userAPI.initiateContactVerification({ type });
-      setCurrentOtpId(res.otpId);
+      setCurrentChallengeToken(res.challengeToken);
       setActiveVerification(type);
     } catch (err) {
       setVerifyError(err.message || "Failed to send OTP. Please try again.");
@@ -37,9 +37,9 @@ export function VerifyContactOverlay({ user, onComplete }) {
     setVerifyLoading(true);
     try {
       await userAPI.confirmContactVerification({
-        otpId: currentOtpId,
-        otp:   verifyOtp,
-        type:  activeVerification,
+        challengeToken: currentChallengeToken,
+        otp:            verifyOtp,
+        type:           activeVerification,
       });
       if (activeVerification === "email") setLocalEmailVerified(true);
       if (activeVerification === "phone") setLocalPhoneVerified(true);

@@ -50,10 +50,10 @@ export function TransferFunds() {
         password,
       });
 
-      // Navigate with both otpId AND transactionId
+      // Navigate with challengeToken AND transactionId
       navigate("/transaction-otp", {
         state: {
-          otpId:           res.otpId,
+          challengeToken:  res.challengeToken,
           transactionId:   res.transactionId,
           expirySeconds:   res.expirySeconds,
           deliveryChannel: res.deliveryChannel ?? "email",

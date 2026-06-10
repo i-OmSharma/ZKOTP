@@ -32,7 +32,7 @@ export const authHelpers = {
   isAuthenticated: ()  => !!localStorage.getItem("token"),
 
   logout: () => {
-    ["token", "user", "isAdmin", "adminUser", "otpId", "otpEmail"].forEach(
+    ["token", "user", "isAdmin", "adminUser", "challengeToken", "otpEmail", "otpPhone"].forEach(
       (k) => localStorage.removeItem(k)
     );
   },
@@ -116,9 +116,9 @@ export const authAPI = {
     apiRequest("/verify", {
       method: "POST",
       body: JSON.stringify({
-        otpId:        data.otpId,
-        otp:          data.otp,
-        isAdminLogin: data.isAdminLogin === true,
+        challengeToken: data.challengeToken,
+        otp:            data.otp,
+        isAdminLogin:   data.isAdminLogin === true,
       }),
     }),
 
@@ -146,10 +146,10 @@ export const authAPI = {
       }),
     }),
 
-  verifyRegistration: (otpId, otp) =>
+  verifyRegistration: (challengeToken, otp) =>
     apiRequest("/register/verify", {
       method: "POST",
-      body: JSON.stringify({ otpId, otp }),
+      body: JSON.stringify({ challengeToken, otp }),
     }),
 
   initiateChangePassword: (data) =>
@@ -165,7 +165,7 @@ export const authAPI = {
     apiRequest("/change-password/verify", {
       method: "POST",
       body: JSON.stringify({
-        otpId:           data.otpId,
+        challengeToken:  data.challengeToken,
         otp:             data.otp,
         newPassword:     data.newPassword,
         confirmPassword: data.confirmPassword,
@@ -189,9 +189,9 @@ export const userAPI = {
     apiRequest("/verify-contact/confirm", {
       method: "POST",
       body: JSON.stringify({
-        otpId: data.otpId,
-        otp:   data.otp,
-        type:  data.type,
+        challengeToken: data.challengeToken,
+        otp:            data.otp,
+        type:           data.type,
       }),
     }),
 
@@ -216,7 +216,7 @@ export const userAPI = {
   verifyEmailChange: (data) =>
     apiRequest("/settings/email/verify", {
       method: "POST",
-      body: JSON.stringify({ otpId: data.otpId, otp: data.otp }),
+      body: JSON.stringify({ challengeToken: data.challengeToken, otp: data.otp }),
     }),
 
   initiatePhoneChange: (data) =>
@@ -231,7 +231,7 @@ export const userAPI = {
   verifyPhoneChange: (data) =>
     apiRequest("/settings/phone/verify", {
       method: "POST",
-      body: JSON.stringify({ otpId: data.otpId, otp: data.otp }),
+      body: JSON.stringify({ challengeToken: data.challengeToken, otp: data.otp }),
     }),
 
   initiatePasswordChangeSetting: (data) =>
@@ -244,7 +244,7 @@ export const userAPI = {
     apiRequest("/settings/password/verify", {
       method: "POST",
       body: JSON.stringify({
-        otpId:           data.otpId,
+        challengeToken:  data.challengeToken,
         otp:             data.otp,
         newPassword:     data.newPassword,
         confirmPassword: data.confirmPassword,
@@ -271,10 +271,10 @@ export const transactionAPI = {
   /**
    * Verify uses otpId + otp + transactionId
    */
-  verifyTransaction: (otpId, otp, transactionId) =>
+  verifyTransaction: (challengeToken, otp, transactionId) =>
     apiRequest("/transaction/verify", {
       method: "POST",
-      body: JSON.stringify({ otpId, otp, transactionId }),
+      body: JSON.stringify({ challengeToken, otp, transactionId }),
     }),
 
   getHistory: (page = 1, limit = 10) =>

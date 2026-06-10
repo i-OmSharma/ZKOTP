@@ -1,67 +1,8 @@
-/**
- * deliveryService.ts
- *
- * Responsible ONLY for publishing the initial delivery request.
- * The RabbitMQ consumer (mail service) owns the retry/fallback logic.
- *
- * Key design decisions:
- * - We publish ONE message per OTP — consumer drives retries
- * - Message contains full channel list + currentChannelIndex
- * - Consumer republishes with updated index on failure
- */
-
-import { publishToQueue } from "../config/rabbitmq.js";
+import { qstashClient } from "../config/qstashClient.js";
 
 export type OTPChannel = "sms" | "email" | "voice";
 
-export interface DeliveryMessage {
-  // Identification
-  otpId: string;
-
-  // Recipient info
-  email: string;
-  phone?: string;
-
-  // OTP body (plain — only transmitted over internal RabbitMQ, never to client)
-  otp: string;
-  subject: string;
-  body: string;
-
-  // Channel orchestration (managed by consumer)
-  channels: OTPChannel[];
-  currentChannelIndex: number;
-  retryCount: number; // retries on current channel
-
-  // Template-selection fields (optional — consumer picks template when present)
-  userName?:        string;
-  context?:         string;
-  location?:        string;
-  channel?:         string;
-  amount?:          number;
-  recipientAccount?: string;
-  contactType?:     "email" | "phone";
-}
-
-export interface SecurityAlertMessage {
-  type:           "security_alert" | "registration_success" | "password_changed";
-  email:          string;
-  subject:        string;
-  body:           string;
-  userName?:      string;
-  accountNumber?: string;
-  balance?:       number;
-  // Security alert fields
-  ip?:            string;
-  location?:      string;
-  resetUrl?:      string;
-  riskLevel?:     string;
-}
-
-// ─── Resolve channel priority based on available contact info ─────────────────
-export function resolveChannels(
-  phone?: string,
-  forceEmailFirst = false
-): OTPChannel[] {
+export function resolveChannels(phone?: string, forceEmailFirst = false): OTPChannel[] {
   if (forceEmailFirst) {
     const ch: OTPChannel[] = ["email"];
     if (phone) ch.push("sms", "voice");
@@ -74,26 +15,32 @@ export function resolveChannels(
   return ch;
 }
 
-/**
- * Publish an OTP delivery request.
- * Publishes only once — consumer handles retries and fallback.
- */
-export async function publishOTPDelivery(
-  msg: DeliveryMessage
-): Promise<boolean> {
-  return publishToQueue("send-otp", msg);
+export async function publishOTPDelivery(payload: {
+  otp: string;
+  channel: OTPChannel;
+  recipient: { email?: string; phoneNumber?: string };
+  purpose: string;
+}): Promise<void> {
+  await qstashClient.publishJSON({
+    url: process.env.QSTASH_WEBHOOK_URL + "/webhook/deliver-otp",
+    body: payload,
+    retries: 3,
+  });
 }
 
-/**
- * Publish a security alert email (separate queue, no retry needed).
- */
-export async function publishSecurityAlert(
-  msg: SecurityAlertMessage
-): Promise<void> {
+export async function publishSecurityAlert(payload: {
+  type: string;
+  email: string;
+  name: string;
+  [key: string]: unknown;
+}): Promise<void> {
   try {
-    await publishToQueue("send-security-alert", msg);
+    await qstashClient.publishJSON({
+      url: process.env.QSTASH_WEBHOOK_URL + "/webhook/security-alert",
+      body: payload,
+      retries: 1,
+    });
   } catch (err) {
-    // Security alerts must never block the auth flow
     console.error("[DeliveryService] Failed to publish security alert:", err);
   }
 }

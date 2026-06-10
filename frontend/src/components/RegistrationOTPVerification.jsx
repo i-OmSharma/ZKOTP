@@ -13,9 +13,14 @@ export const RegistrationOTPVerification = () => {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const otpId           = location.state?.otpId           ?? "";
+  const challengeToken  = location.state?.challengeToken  ?? "";
   const email           = location.state?.email           ?? "";
+  const phoneNumber     = location.state?.phoneNumber     ?? "";
   const deliveryChannel = location.state?.deliveryChannel ?? "email";
+
+  const recipientDisplay = deliveryChannel === "sms" && phoneNumber
+    ? phoneNumber
+    : email;
 
   const { timeLeft } = useCountdown(600); // 10 minutes
 
@@ -24,10 +29,10 @@ export const RegistrationOTPVerification = () => {
   const [error,   setError]   = useState("");
 
   useEffect(() => {
-    if (!otpId) {
+    if (!challengeToken) {
       navigate("/signup", { replace: true });
     }
-  }, [otpId, navigate]);
+  }, [challengeToken, navigate]);
 
   const handleVerify = async (e) => {
     e.preventDefault();
@@ -44,7 +49,7 @@ export const RegistrationOTPVerification = () => {
 
     setLoading(true);
     try {
-      const response = await authAPI.verifyRegistration(otpId, otp.trim());
+      const response = await authAPI.verifyRegistration(challengeToken, otp.trim());
 
       navigate("/account-success", {
         replace: true,
@@ -67,16 +72,16 @@ export const RegistrationOTPVerification = () => {
       <div className="bg-white rounded-2xl shadow-md w-full max-w-md p-8">
 
         <h2 className="text-2xl font-semibold text-gray-800 mb-1">
-          Verify your email
+          {deliveryChannel === "sms" ? "Verify your phone" : "Verify your email"}
         </h2>
         <p className="text-gray-500 text-sm mb-4">
           OTP sent via{" "}
           <span className="font-medium text-blue-600">
             {channelLabel(deliveryChannel)}
           </span>
-          {email && (
+          {recipientDisplay && (
             <>
-              {" "}to <span className="font-medium">{email}</span>
+              {" "}to <span className="font-medium">{recipientDisplay}</span>
             </>
           )}
         </p>

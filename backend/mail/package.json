@@ -14,16 +14,18 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "amqplib": "^0.10.9",
+    "@types/twilio": "^3.19.2",
+    "@upstash/qstash": "^2.11.0",
     "dotenv": "^17.2.1",
     "express": "^5.1.0",
-    "nodemailer": "^7.0.5"
+    "nodemailer": "^7.0.5",
+    "twilio": "^6.0.2"
   },
   "devDependencies": {
-    "@types/amqplib": "^0.10.7",
     "@types/dotenv": "^6.1.1",
     "@types/express": "^5.0.3",
     "@types/nodemailer": "^7.0.1",
-    "concurrently": "^9.2.1"
+    "concurrently": "^9.2.1",
+    "typescript": "^5.8.3"
   }
 }

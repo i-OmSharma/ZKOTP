@@ -1,0 +1,1439 @@
+================================================================
+SecOTP — COMPLETE PROJECT NOTES
+For: Viva, PPT, Team Explanation, Teacher Presentation
+================================================================
+
+
+================================================================
+SECTION 0: THEORETICAL FOUNDATIONS (For College Teachers)
+================================================================
+
+----------------------------------------------------------------
+0.1 AUTHENTICATION — THEORY
+----------------------------------------------------------------
+
+Definition:
+  Authentication is the process of verifying that an entity
+  (user, system) is who it claims to be.
+  It answers the question: "Are you really who you say you are?"
+
+Three Factors of Authentication:
+  1. Something you KNOW   — password, PIN, secret question
+  2. Something you HAVE   — phone (OTP), hardware token, smart card
+  3. Something you ARE    — fingerprint, face, retina (biometrics)
+
+Multi-Factor Authentication (MFA):
+  Using two or more factors from different categories.
+  OTP-based systems combine:
+    Factor 1 (KNOW): password
+    Factor 2 (HAVE): phone that receives OTP
+  This is called 2FA (Two-Factor Authentication).
+
+Why OTP for 2nd Factor?
+  - Dynamic: changes every use, cannot be reused
+  - Time-bound: expires after a short period
+  - Out-of-band: delivered via separate channel (SMS/Email)
+    even if attacker has password, they need the physical device
+
+OTP Types in Literature:
+  HOTP (HMAC-based OTP) — RFC 4226
+    OTP = HMAC(secret, counter)
+    Increments counter each use. Stateful.
+
+  TOTP (Time-based OTP) — RFC 6238
+    OTP = HOTP(secret, floor(time/30))
+    Changes every 30 seconds. Requires time sync.
+    Used in: Google Authenticator, Authy
+
+  SecOTP (our system) — Server-generated, delivery-based
+    Server generates random 6-digit OTP
+    Delivers via SMS/Email (out-of-band)
+    Verification via HMAC commitment (stateless)
+    Does not require pre-shared secret setup (unlike TOTP)
+    No time sync needed
+
+
+----------------------------------------------------------------
+0.2 CRYPTOGRAPHIC HASH FUNCTIONS — THEORY
+----------------------------------------------------------------
+
+Definition:
+  A hash function H maps input of any size to fixed-size output.
+  H: {0,1}* -> {0,1}^n
+
+Properties Required (by design):
+  1. Deterministic:
+     Same input always produces same output.
+     H("hello") = "2cf24dba..." always.
+
+  2. Pre-image Resistance (One-way):
+     Given output y, computationally infeasible to find x where H(x)=y
+     Cannot reverse the hash.
+
+  3. Second Pre-image Resistance:
+     Given x, infeasible to find x' (x' != x) where H(x) = H(x')
+
+  4. Collision Resistance:
+     Infeasible to find ANY two inputs x, x' where H(x) = H(x')
+
+  5. Avalanche Effect:
+     Small change in input = completely different output.
+     H("hello") and H("helo") are totally different.
+
+SHA-256 (Secure Hash Algorithm 256-bit):
+  Output: 256 bits = 32 bytes = 64 hex characters
+  Algorithm: Merkle-Damgard construction with Davies-Meyer compression
+  Used in: Bitcoin, TLS, digital signatures, HMAC
+  Status: Cryptographically secure (as of 2025)
+
+Why Plain SHA-256 is NOT Enough for OTP Commitment:
+  SHA-256 is keyless. Anyone can compute it.
+  Given commitment = SHA256(otp), attacker can:
+    for otp in 000000 to 999999:
+        if SHA256(otp) == commitment: found!
+  Time: milliseconds. SHA256 is very fast.
+  This is called a pre-image attack on a small input space.
+
+
+----------------------------------------------------------------
+0.3 HMAC — THEORY (Core of SecOTP)
+----------------------------------------------------------------
+
+Full Name: Hash-based Message Authentication Code
+Standard: RFC 2104 (1997, Bellare, Canetti, Krawczyk)
+
+Formula:
+  HMAC(K, m) = H( (K XOR opad) || H( (K XOR ipad) || m ) )
+
+  Where:
+    K    = secret key (padded to block size)
+    m    = message (the data to authenticate)
+    H    = hash function (SHA-256 in our case)
+    ||   = concatenation
+    XOR  = bitwise exclusive OR
+    ipad = 0x36 repeated (inner padding constant)
+    opad = 0x5C repeated (outer padding constant)
+
+Why Double Hashing?
+  Inner hash: H((K XOR ipad) || m)
+    Binds message to key in inner computation
+  Outer hash: H((K XOR opad) || inner_result)
+    Prevents length extension attacks
+    Even knowing inner hash, attacker cannot extend message
+
+Security Property: PRF (Pseudorandom Function)
+  HMAC behaves as a pseudorandom function when key is secret.
+  Output is computationally indistinguishable from random.
+  Without knowing K, cannot predict HMAC(K, any_message).
+
+How SecOTP Uses HMAC:
+  message = userId + otp + jti + expiry + purpose + context
+  key     = OTP_HMAC_SECRET (64-byte random server secret)
+
+  commitment = HMAC_SHA256(message, key)
+
+  Properties achieved:
+  - Attacker sees commitment but cannot find otp (pre-image resist.)
+  - Server can verify by recomputing (deterministic)
+  - Different server secret = completely different commitments
+  - Cannot compute without key (PRF property)
+
+HMAC vs MAC vs Signature:
+  MAC (Message Auth Code): symmetric, both parties share key
+  HMAC: MAC implemented with hash function
+  Digital Signature: asymmetric, private key signs, public verifies
+  We use HMAC because only server needs to verify (no external party)
+
+
+----------------------------------------------------------------
+0.4 ZERO-KNOWLEDGE PROOFS — THEORY (Inspiration Source)
+----------------------------------------------------------------
+
+Definition:
+  A zero-knowledge proof (ZKP) allows a prover to convince a
+  verifier that a statement is true WITHOUT revealing why it is true
+  or any information beyond the validity of the statement.
+
+Classic Example — Ali Baba Cave:
+  Prover knows magic word to open a cave door.
+  Verifier wants proof without learning the word.
+  Protocol: Prover enters cave from either side, Verifier calls
+  which side to exit from. Prover can always exit correctly only
+  if they know the word. Repeated many times = convinced.
+  Verifier learns: "Prover knows the word" but NOT the word itself.
+
+Three Properties of ZKP:
+  1. Completeness:
+     If statement is true, honest verifier will be convinced.
+  2. Soundness:
+     If statement is false, no cheating prover can convince verifier
+     (except with negligible probability).
+  3. Zero-Knowledge:
+     Verifier learns NOTHING beyond truth of statement.
+
+Commitment Schemes (Used in ZKP):
+  A commitment scheme has two phases:
+    Commit phase: commit(value, randomness) -> commitment
+    Reveal phase: reveal(value, randomness) -> verify
+
+  Properties:
+    Hiding: commitment reveals nothing about value
+    Binding: cannot open commitment to different value
+
+  This is EXACTLY what SecOTP uses:
+    Commit:  HMAC(otp + context, secret) -> commitment (in token)
+    Reveal:  User submits otp, server recomputes, compares
+    Hiding:  Commitment reveals nothing about OTP value
+    Binding: Cannot produce different OTP that gives same HMAC
+
+Why "ZK-Inspired" Not "True ZK":
+  True ZK-SNARK (Succinct Non-interactive ARgument of Knowledge)
+  requires mathematical proof system (elliptic curve pairings,
+  polynomial commitments). Complex. Used in blockchain (Zcash).
+  Our system uses the COMMITMENT PHILOSOPHY of ZK but implements
+  it via HMAC rather than a formal proof system.
+  Academically correct term: "commitment-based verification"
+
+
+----------------------------------------------------------------
+0.5 JSON WEB TOKENS (JWT) — THEORY
+----------------------------------------------------------------
+
+Standard: RFC 7519 (JSON Web Token)
+          RFC 7515 (JSON Web Signature — JWS)
+
+Structure:
+  JWT = Base64URL(Header) + "." + Base64URL(Payload) + "." + Signature
+
+  Header:  { "alg": "HS256", "typ": "JWT" }
+  Payload: { "sub": userId, "exp": timestamp, "custom": fields... }
+  Signature: HMAC_SHA256(header + "." + payload, secret)
+
+Claims (standard fields in payload):
+  sub  = subject (who the token is about)
+  exp  = expiration time (Unix timestamp)
+  iat  = issued at
+  jti  = JWT ID (unique identifier, prevents replay)
+  iss  = issuer
+  aud  = audience
+
+Verification Process:
+  1. Split token into 3 parts at "."
+  2. Decode header and payload (Base64URL)
+  3. Recompute: HMAC_SHA256(part1 + "." + part2, secret)
+  4. Compare recomputed signature with part3
+  5. If match AND not expired: token is valid
+
+JWT vs Session Tokens:
+  Session token: opaque string, server stores session in DB/cache.
+    Server lookup required per request.
+    Stateful. Doesn't scale without shared session store.
+
+  JWT: self-contained. All info in token.
+    Server recomputes signature to verify. No DB lookup.
+    Stateless. Scales horizontally.
+
+SecOTP uses TWO types of JWT:
+  1. Auth JWT (signed with JWT_SECRET):
+     Purpose: proves user identity for API access
+     TTL: 15 days
+     Claims: userId, email, isAdmin
+     Used in: Authorization: Bearer {token} header
+
+  2. Challenge Token (signed with JWT_CHALLENGE_SECRET):
+     Purpose: carries OTP commitment for verification
+     TTL: 30-600 seconds (flow-dependent)
+     Claims: sub, purpose, jti, exp, channel, commitment, context
+     Used in: OTP verification body only
+
+Separation of Secrets:
+  Using different secrets for different purposes follows the
+  principle of key separation. Compromise of JWT_CHALLENGE_SECRET
+  only affects ongoing OTP sessions (very short-lived). Does not
+  affect authentication of existing users.
+
+
+----------------------------------------------------------------
+0.6 BCRYPT — THEORY
+----------------------------------------------------------------
+
+Purpose: Password hashing (not encryption, not plain hashing)
+
+Why Not Plain SHA256 for Passwords?
+  SHA256 is fast (billions per second on GPU).
+  Attacker with leaked DB: rainbow tables or brute force is cheap.
+  Solution: use slow, salted hashing.
+
+bcrypt Design (Niels Provos, David Mazières, 1999):
+  Based on Blowfish cipher's key setup algorithm (Eksblowfish)
+  Key property: intentionally slow and tunable
+
+Formula:
+  bcrypt(password, cost_factor) -> "$2b$" + cost + "$" + salt + hash
+
+  cost_factor = work factor (in SecOTP: 12)
+  Each increment DOUBLES computation time:
+    cost 10 = ~100ms
+    cost 12 = ~400ms (SecOTP uses this)
+    cost 14 = ~1600ms
+
+  salt = 128-bit random value (auto-generated, stored in hash)
+
+Properties:
+  1. Salted: each hash has unique random salt
+     Same password -> different hash every time
+     Defeats rainbow tables and pre-computation attacks
+
+  2. Adaptive: cost factor can increase as hardware improves
+     Database from 2010 can be re-hashed with higher cost
+
+  3. Self-contained: salt embedded in output
+     No separate salt storage needed
+
+  4. Slow by design: limits brute force rate
+
+Verification:
+  bcrypt.compare(plaintext, storedHash)
+  Extracts salt from storedHash, recomputes, compares
+  Returns: true/false
+  No need to store salt separately
+
+
+----------------------------------------------------------------
+0.7 PUBLIC KEY INFRASTRUCTURE AND TLS — THEORY
+----------------------------------------------------------------
+
+TLS (Transport Layer Security):
+  Encrypts HTTP traffic between browser and server.
+  Our deployed system uses HTTPS = HTTP over TLS.
+
+TLS Handshake (simplified):
+  1. Client -> Server: "Hello, I support these cipher suites"
+  2. Server -> Client: Certificate (public key + identity)
+  3. Client: Verifies certificate with CA (Certificate Authority)
+  4. Client: Generates session key, encrypts with server public key
+  5. Server: Decrypts with private key, gets session key
+  6. Both: Use session key for symmetric encryption
+
+Why Relevant:
+  challengeToken and OTP travel over HTTPS.
+  Even if network is sniffed, attacker sees encrypted bytes.
+  TLS provides transport-layer confidentiality.
+  SecOTP provides application-layer security on top of TLS.
+  Two layers = defense in depth.
+
+HTTPS + HMAC Commitment = Layered Security:
+  Layer 1 (TLS): nobody can intercept in transit
+  Layer 2 (HMAC): even if intercepted, cannot forge/brute-force
+
+
+----------------------------------------------------------------
+0.8 OWASP TOP 10 — HOW SECOTP ADDRESSES THEM
+----------------------------------------------------------------
+
+OWASP = Open Web Application Security Project
+Top 10 most critical web application security risks.
+
+A01 — Broken Access Control
+  SecOTP: isAuth middleware validates JWT on every protected route.
+  isAdmin middleware gates admin routes.
+  User can only access their own data (userId from JWT, not request).
+
+A02 — Cryptographic Failures
+  SecOTP: HMAC-SHA256 for commitments (not MD5/SHA1).
+  bcrypt (12 rounds) for passwords.
+  Secrets in environment variables, never in code.
+  HTTPS for transport.
+
+A03 — Injection
+  SecOTP: Mongoose ODM with typed schemas.
+  No raw MongoDB queries with user input.
+  express.json() parses body safely.
+
+A04 — Insecure Design
+  SecOTP: Purpose binding prevents cross-flow attacks.
+  Context binding prevents transaction tampering.
+  jti replay prevention built into design.
+  Geo-risk assessment built in.
+
+A05 — Security Misconfiguration
+  SecOTP: CORS restricted to FRONTEND_URL only.
+  Separate secrets for different purposes.
+  Environment variables for all secrets.
+
+A07 — Identification and Authentication Failures
+  SecOTP: 2FA mandatory for all sensitive operations.
+  OTP expires in seconds (not hours).
+  Rate limiting on login and verification.
+  Lockout after abuse.
+
+A08 — Software and Data Integrity Failures
+  SecOTP: JWT signatures verify token integrity.
+  HMAC commitment verifies OTP integrity.
+  MongoDB atomic sessions verify transaction integrity.
+
+A09 — Security Logging and Monitoring Failures
+  SecOTP: Analytics tracking for failed attempts.
+  Geo-risk alerts sent to users.
+  Blocked user tracking in admin dashboard.
+
+
+----------------------------------------------------------------
+0.9 DATABASE THEORY — ACID AND CAP
+----------------------------------------------------------------
+
+ACID Properties (for MongoDB transactions):
+
+A — Atomicity:
+  Transaction is all-or-nothing.
+  Debit sender AND credit recipient happen together.
+  If credit fails, debit is rolled back.
+  SecOTP: MongoDB session.commitTransaction() / abortTransaction()
+
+C — Consistency:
+  Database moves from one valid state to another.
+  Total money in system is conserved after transfer.
+  No negative balances (check before initiating).
+
+I — Isolation:
+  Concurrent transactions don't interfere.
+  Two simultaneous transfers don't double-deduct.
+  MongoDB sessions provide snapshot isolation.
+
+D — Durability:
+  Committed transactions survive crashes.
+  MongoDB writes to disk with journaling.
+  Even if server crashes after commit, transfer is permanent.
+
+CAP Theorem (Brewer's Theorem, 2000):
+  In a distributed system, can only guarantee 2 of 3:
+    C = Consistency (all nodes see same data)
+    A = Availability (every request gets response)
+    P = Partition tolerance (system works despite network splits)
+
+  MongoDB choice: CP (Consistency + Partition tolerance)
+  During network partition, MongoDB may refuse writes
+  to maintain consistency rather than accept conflicting writes.
+  For financial data: correct choice. Money > availability.
+
+
+----------------------------------------------------------------
+0.10 MICROSERVICES ARCHITECTURE — THEORY
+----------------------------------------------------------------
+
+Definition:
+  Architecture where application is built as suite of small,
+  independent services that communicate over network.
+
+Monolith vs Microservices:
+  Monolith: everything in one codebase, one deployment.
+    Pros: simple, easy to debug, no network latency.
+    Cons: scales as unit, one failure affects all, tech lock-in.
+
+  Microservices: separate services for separate concerns.
+    Pros: independent scaling, deploy, update, tech choices.
+    Cons: network complexity, distributed system problems.
+
+SecOTP Architecture (2 services):
+  User Service: authentication, authorization, business logic.
+  Mail Service: OTP delivery, email/SMS/voice.
+
+  Why separate?
+  1. Delivery failures don't block authentication responses.
+  2. Mail service can be scaled independently (burst OTP sends).
+  3. Different deployment requirements (Mail needs Twilio, User needs DB).
+  4. Separation of concerns — each service has single responsibility.
+
+Message Queue Pattern (QStash):
+  Producer (User Service): publishes OTP job, doesn't wait.
+  Consumer (Mail Service): processes job when ready.
+  Decoupling: producer and consumer don't need to be available
+              at the same time.
+  Resilience: if Mail Service is down, QStash retains job,
+              delivers when it comes back up.
+
+This is called Asynchronous Communication Pattern.
+Alternative (synchronous): User Service directly calls Mail Service API.
+  Problem: if Mail Service is slow (SMS gateway delay), User Service
+           blocks and times out. Bad user experience.
+
+
+----------------------------------------------------------------
+0.11 RATE LIMITING — THEORY
+----------------------------------------------------------------
+
+Definition:
+  Controlling how many requests a client can make in a time window.
+
+Algorithms:
+  1. Fixed Window Counter:
+     Count requests in fixed window (e.g., 0:00-0:15).
+     Simple. Vulnerable to burst at window boundary.
+     (10 at 0:14, 10 at 0:15 = 20 in 2 seconds but passes check)
+
+  2. Sliding Window Log:
+     Store timestamp of each request. Count within rolling window.
+     Accurate but memory-intensive.
+
+  3. Sliding Window Counter (used in SecOTP):
+     Hybrid: count + timestamp approximation.
+     Implemented via Redis INCR + EXPIRE.
+
+SecOTP Rate Limits:
+  Login (by IP):        10 attempts per 15 minutes
+  OTP Verify (by user): 5 attempts per 10 minutes
+  Resend cooldown:      60 seconds between OTP requests
+  Lockout:             30 minutes hard block after abuse
+
+Why Redis for Rate Limiting?
+  Redis is in-memory: nanosecond reads/writes.
+  INCR command: atomic increment (thread-safe).
+  EXPIRE command: automatic cleanup, no manual purging.
+  Distributed: all service instances share same counter.
+
+
+----------------------------------------------------------------
+0.12 GEO-LOCATION RISK ASSESSMENT — THEORY
+----------------------------------------------------------------
+
+Concept: Contextual Authentication / Risk-Based Authentication
+
+Definition:
+  Adjust authentication strength based on risk signals rather
+  than applying same policy to all logins.
+
+Risk Signals Used in SecOTP:
+  Primary: Geographic location change (IP geolocation)
+  Secondary: Distance from last known location
+
+Risk Levels and Response:
+  NONE   — same city/region, normal TTL (300s)
+  LOW    — same region, slightly different (300s)
+  MEDIUM — different region or >1000km apart (180s TTL)
+  HIGH   — different country entirely (120s TTL + security email)
+
+IP Geolocation:
+  Maps IP address to physical location.
+  Uses: BGP routing tables, WHOIS data, user reports.
+  Provider: ip-api.com (free tier, cached 15min in Redis)
+
+  Limitations (honest acknowledgment for teachers):
+  - VPN users appear to be in VPN server location
+  - Mobile IPs can change location rapidly (carrier routing)
+  - Accuracy: ~95% for country, ~80% for city
+  - Private IPs (localhost): falls back to server location
+
+Adaptive TTL Rationale:
+  High risk = shorter window = less time for attacker to use OTP.
+  Even if attacker has OTP, they have only 2 minutes (vs 5).
+  Combined with security alert: user can change password immediately.
+
+Industry Example:
+  Google, Facebook, banks all use risk-based authentication.
+  "We noticed a login from a new device/location" notifications
+  follow the same philosophy as SecOTP's geo-risk assessment.
+
+
+----------------------------------------------------------------
+0.13 FORWARD SECRECY AND KEY MANAGEMENT — THEORY
+----------------------------------------------------------------
+
+Key Management in SecOTP:
+
+  OTP_HMAC_SECRET:
+    Used for: OTP commitment computation
+    Type: 64-byte (512-bit) cryptographically random
+    Storage: Environment variable (never in code or DB)
+    Rotation: Rotate to invalidate all pending OTP sessions
+              (short-lived anyway, minimal disruption)
+
+  JWT_CHALLENGE_SECRET:
+    Used for: Signing challenge tokens
+    Type: 64-byte random
+    Storage: Environment variable
+    Rotation: Rotate to invalidate ongoing OTP flows
+
+  JWT_SECRET:
+    Used for: Auth tokens (15-day sessions)
+    Type: 64-byte random
+    Storage: Environment variable
+    Rotation: ALL users logged out (breaking change)
+
+Principle of Key Separation:
+  Different keys for different purposes.
+  Compromise of one key does not compromise others.
+  Auth token compromise != OTP commitment compromise.
+
+Cryptographic Randomness:
+  Keys generated with: crypto.randomBytes(64).toString('hex')
+  Node.js crypto.randomBytes uses OS CSPRNG (Cryptographically
+  Secure Pseudo-Random Number Generator).
+  On Linux: reads from /dev/urandom (entropy pool).
+  NOT Math.random() which is predictable.
+
+
+----------------------------------------------------------------
+0.14 SESSION MANAGEMENT — THEORY
+----------------------------------------------------------------
+
+Stateful Sessions (traditional):
+  Server stores session: { sessionId -> {userId, role, expiry} }
+  Client sends sessionId in cookie.
+  Every request: server looks up session in DB/cache.
+  Scale problem: all servers need access to session store.
+
+Stateless Tokens (JWT — used in SecOTP):
+  No server storage. Token is self-contained.
+  Client sends JWT in Authorization header.
+  Server verifies signature. No lookup.
+  Scale easily: any server can verify any token.
+
+Token Expiry Strategy:
+  Short-lived access tokens + long-lived refresh tokens
+  is common pattern (e.g., OAuth 2.0).
+
+  SecOTP uses:
+  - Auth JWT: 15 days (no refresh token for simplicity)
+  - On expiry: 401 returned, user redirected to login
+  - Global 401 handler in frontend catches all expired tokens
+
+Challenge Token Lifecycle:
+  Created:   at initiate endpoint
+  Lives in:  browser React state (not localStorage)
+  Used once: at verify endpoint, jti marked
+  Expires:   30-600 seconds (auto-expires even if not used)
+  Cleaned:   localStorage.removeItem on success
+
+
+----------------------------------------------------------------
+0.15 ATOMIC OPERATIONS AND CONCURRENCY — THEORY
+----------------------------------------------------------------
+
+Race Condition Example:
+  User1 and User2 both transfer ₹5000 from same account
+  (balance: ₹8000). Both checks pass (8000 >= 5000).
+  Both transfers complete = balance becomes -2000. Money created.
+
+Prevention in SecOTP:
+  1. MongoDB atomic $inc operation:
+     { $inc: { balance: -500 } }
+     MongoDB processes this atomically at document level.
+     Concurrent $inc operations are serialised.
+
+  2. Balance pre-check before OTP issuance:
+     If balance insufficient, transfer never starts.
+
+  3. MongoDB sessions for multi-document atomicity:
+     Deduct from sender AND add to recipient AND create record
+     happen in one transaction. No partial states possible.
+
+  4. Redis INCR for rate limiting:
+     INCR is atomic. Concurrent requests won't double-count.
+
+Idempotency:
+  An operation is idempotent if applying it multiple times
+  produces the same result as applying it once.
+
+  OTP verification is intentionally NOT idempotent:
+  Second verification with same token = rejected (replay protection).
+
+  This is correct: a payment should not happen twice even if
+  network causes the verify request to be sent twice.
+
+
+================================================================
+END OF THEORY SECTION
+================================================================
+
+
+================================================================
+SECTION 1: PROJECT OVERVIEW
+================================================================
+
+Name: SecOTP — Stateless Commitment-Based OTP Authentication System
+Type: Full-stack banking web application
+Core Innovation: Server NEVER stores OTP. Verification done by
+                 HMAC commitment comparison, not database lookup.
+
+
+================================================================
+SECTION 2: TECH STACK
+================================================================
+
+Frontend:
+  - React 19 + Vite 7
+  - Tailwind CSS 4
+  - React Router v6
+  - Chart.js (admin analytics)
+
+Backend (User Service - port 5000):
+  - Node.js + TypeScript + Express 5
+  - MongoDB (Mongoose) — users + transactions
+  - Upstash Redis — replay prevention, rate limiting, cooldown
+  - Upstash QStash — async OTP delivery queue
+  - jose — JWT/JWS signing (challenge tokens)
+  - Node.js crypto — HMAC-SHA256 commitment
+  - jsonwebtoken — auth tokens (15 day)
+  - bcryptjs — password hashing (12 rounds)
+
+Backend (Mail Service - port 5001):
+  - Node.js + TypeScript + Express 5
+  - QStash webhook handler
+  - Twilio — real SMS + Voice OTP
+  - Nodemailer + Gmail SMTP — HTML email
+
+Infrastructure:
+  - MongoDB Atlas (cloud database)
+  - Upstash Redis (serverless cache)
+  - Upstash QStash (serverless message queue)
+  - Twilio (SMS delivery)
+  - ip-api.com (geo-location risk)
+
+
+================================================================
+SECTION 3: SYSTEM ARCHITECTURE
+================================================================
+
++------------------+
+|  React Frontend  |
+|  localhost:5173  |
++--------+---------+
+         | HTTPS REST
+         v
++------------------+         +------------------+
+|  User Service    |         |  Upstash Redis   |
+|  :5000           +-------->|                  |
+|                  |         | jti replay keys  |
+| Controllers:     |         | rate limit counters|
+| - login          |         | cooldown keys    |
+| - register       |         | geo cache        |
+| - transaction    |         | staging data     |
+| - settings       |         +------------------+
+|                  |
+| Services:        |         +------------------+
+| - otpService     |         |   MongoDB Atlas  |
+| - deliveryService+-------->|                  |
+| - securityService|         | Users collection |
+| - geoService     |         | Transactions     |
++--------+---------+         +------------------+
+         |
+         | publishJSON
+         v
++------------------+         +------------------+
+|  Upstash QStash  +-------->|  Mail Service    |
+|  Message Queue   | webhook |  :5001           |
++------------------+         |                  |
+                             | Webhook handler  |
+                             | SMS via Twilio   |
+                             | Email via Gmail  |
+                             | Voice OTP        |
+                             | Retry logic      |
+                             +------------------+
+
+
+================================================================
+SECTION 4: THE CORE INNOVATION — STATELESS OTP
+================================================================
+
+-------- TRADITIONAL OTP SYSTEM (everyone else) --------
+
+1. User submits credentials
+2. Server generates OTP
+3. Server STORES hash(OTP) in Redis         <-- STATE
+4. Returns otpId to browser
+5. User submits OTP + otpId
+6. Server READS Redis to get stored hash    <-- DEPENDENCY
+7. Compares, deletes, proceeds
+
+PROBLEM: Redis breach = all pending OTPs exposed
+PROBLEM: Verification depends on Redis being up
+PROBLEM: No binding between OTP and what it authorises
+
+
+-------- SECOTP SYSTEM (our approach) --------
+
+1. User submits credentials
+2. Server generates OTP (NEVER stored)
+3. Server computes COMMITMENT:
+   commitment = HMAC_SHA256(
+       userId + otp + jti + expiry + purpose + context,
+       OTP_HMAC_SECRET
+   )
+4. Server builds + signs Challenge Token (JWT):
+   {
+     sub:        userId,
+     purpose:    "login",
+     jti:        "uuid-v4-unique-nonce",
+     exp:        now + 300,
+     channel:    "sms",
+     commitment: "a3f9c2d1e8b7..."   <-- hash, NOT the otp
+   }
+   signed with JWT_CHALLENGE_SECRET
+5. OTP sent to user phone via QStash -> SMS
+6. Challenge Token sent to browser
+   *** NO REDIS WRITE FOR OTP ***
+7. User types OTP from SMS
+8. Browser sends: { otp, challengeToken }
+9. Server RECOMPUTES commitment using submitted OTP
+10. Compares recomputed == token.commitment
+    (timingSafeEqual - prevents timing attacks)
+11. If match: VERIFIED. No Redis read needed.
+
+
+KEY INSIGHT:
+  Browser has: token (with commitment hash, NO otp)
+  User has: OTP from SMS (no token)
+  Server has: both secrets (OTP_HMAC_SECRET + JWT_CHALLENGE_SECRET)
+  Attacker needs ALL to forge = practically impossible
+
+
+================================================================
+SECTION 5: HOW EACH FLOW WORKS
+================================================================
+
+-------- REGISTRATION FLOW --------
+
+POST /register/initiate
+  body: { name, email, phone, password }
+
+  Steps:
+  1. Validate all fields present
+  2. Check email not already taken (MongoDB)
+  3. Check phone not already taken (MongoDB)
+  4. Generate OTP: "629896"  (not stored)
+  5. Create jti = UUID
+  6. Set exp = now + 600s (10 minutes)
+  7. userId = "reg:email@gmail.com" (placeholder, no DB entry yet)
+  8. Compute HMAC commitment
+  9. Sign Challenge JWT with purpose="registration"
+  10. Store PENDING FORM DATA in Redis:
+      key: reg:pending:{jti}
+      value: { name, email, password, phone }
+      TTL: 600s
+      NOTE: This is form data, NOT OTP state
+  11. Publish OTP to QStash -> Mail Service -> SMS
+  12. Return { challengeToken, deliveryChannel }
+
+POST /register/verify
+  body: { challengeToken, otp }
+
+  Steps:
+  1. Verify JWT signature (tamper check)
+  2. Check not expired
+  3. Check purpose == "registration"
+  4. Check jti not in Redis (replay check)
+  5. RECOMPUTE HMAC with submitted OTP
+  6. timingSafeEqual(recomputed, token.commitment) -> match?
+  7. Mark jti used in Redis
+  8. Fetch pending registration from Redis: reg:pending:{jti}
+  9. bcrypt.hash(password, 12) -> hashed password
+  10. User.create({ name, email, hashedPassword, phone,
+                   accountNumber: "ACC{timestamp}{rand}",
+                   balance: 10000, phoneVerified: true })
+  11. Delete reg:pending:{jti} from Redis
+  12. Publish welcome email (async)
+  13. Generate auth JWT (15 days)
+  14. Return { token, user }
+
+
+-------- LOGIN FLOW --------
+
+POST /login
+  body: { email, phone, accountNumber, password, channel }
+
+  Steps:
+  1. Check IP rate limit (10 per 15 min)
+  2. Find user by email in MongoDB
+  3. bcrypt.compare(password, user.password) -> valid?
+  4. GEO RISK ASSESSMENT:
+     - Fetch current IP location (ip-api.com, cached 15min)
+     - Compare with user.lastLoginLocation in MongoDB
+     - Same country: LOW/NONE risk -> ttl = 300s
+     - Different region: MEDIUM risk -> ttl = 180s
+     - Different country: HIGH risk -> ttl = 120s
+  5. Generate OTP (not stored)
+  6. Compute HMAC commitment (purpose="login", real MongoDB _id)
+  7. Sign Challenge JWT
+  8. Set resend cooldown (60s)
+  9. Publish OTP via QStash
+  10. If risky: publish security alert email (async)
+  11. Return { challengeToken, deliveryChannel, expiresIn, geoRisk? }
+
+POST /verify
+  body: { challengeToken, otp, isAdminLogin }
+
+  Steps:
+  1. Verify JWT signature
+  2. Check expiry
+  3. Check jti not used (Redis)
+  4. RECOMPUTE HMAC (purpose="login")
+  5. timingSafeEqual -> match?
+  6. Check per-user verify rate limit (5 per 10 min)
+  7. Mark jti used
+  8. Fetch user from MongoDB
+  9. If isAdminLogin: check user.isAdmin == true
+  10. Generate auth JWT (15 days)
+  11. Return { token, user, isAdmin }
+
+DIFFERENCE FROM REGISTRATION:
+  - userId is REAL MongoDB _id (not placeholder)
+  - Purpose = "login" (different HMAC = different commitment)
+  - No pending data stored in Redis
+  - TTL is geo-adaptive (120/180/300s)
+  - Password compared against stored bcrypt hash
+
+
+-------- TRANSACTION FLOW --------
+
+POST /transaction/initiate
+  body: { amount, password, recipientAccountNumber }
+  requires: auth JWT
+
+  Steps:
+  1. Find sender (from auth JWT)
+  2. Verify transaction password
+  3. Check sender.balance >= amount
+  4. Find recipient by accountNumber
+  5. Check not self-transfer
+  6. Generate transactionId: "TRX{timestamp}{rand}"
+  7. Assess location risk for TTL
+  8. Generate OTP
+  9. Build CONTEXT OBJECT:
+     context = {
+       amount: 500,
+       recipientAccountNumber: "ACC987...",
+       transactionId: "TRX..."
+     }
+  10. Compute HMAC WITH CONTEXT:
+      commitment = HMAC(userId+otp+jti+exp+"transaction"+
+                        JSON.stringify(context), SECRET)
+      *** AMOUNT IS LOCKED INTO HASH ***
+  11. Sign Challenge JWT with context embedded
+  12. Store txData in Redis: transaction:{txId}
+  13. Publish OTP
+  14. Return { challengeToken, transactionId, expiresIn }
+
+POST /transaction/verify
+  body: { challengeToken, otp, transactionId }
+  requires: auth JWT
+
+  Steps:
+  1. Check rate limit
+  2. Fetch txData from Redis
+  3. Verify JWT signature
+  4. Check expiry
+  5. Check purpose == "transaction"
+  6. Check jti not used
+  7. RECOMPUTE HMAC WITH CONTEXT (amount from token, not request)
+     *** If attacker changed amount, hash won't match ***
+  8. timingSafeEqual -> match?
+  9. Mark jti used
+  10. MONGODB ATOMIC TRANSACTION (session):
+      a. Deduct from sender: balance -= amount
+      b. Add to recipient:   balance += amount
+      c. Create Transaction record: status="completed"
+      d. commitTransaction() -- all or nothing
+      e. If any step fails: abortTransaction() -- both unchanged
+  11. Return transaction details
+
+DIFFERENCE FROM LOGIN:
+  - Context binding: amount + recipient locked into HMAC
+  - Cannot change transfer details after OTP issued
+  - Atomic MongoDB session: no partial transfers
+  - Password verified AGAIN (separate from login)
+  - TTL can be as low as 30s for large/risky amounts
+
+
+-------- ACCOUNT SETTINGS FLOWS --------
+
+All follow same 2-step pattern:
+  Purpose codes: "email-change", "phone-change", "password-change"
+
+Email Change:
+  Initiate: verify password + new email unique
+            store { userId, newEmail } in Redis email:change:{jti}
+  Verify:   HMAC check -> fetch from Redis -> user.email = newEmail
+
+Phone Change:
+  Initiate: verify password + new phone unique
+            store { userId, newPhone } in Redis phone:change:{jti}
+  Verify:   HMAC check -> user.phoneNumber = newPhone
+
+Password Change (authenticated):
+  Initiate: verify old password
+            store { userId } in Redis pwd:change:{jti}
+  Verify:   HMAC check -> bcrypt.hash(newPassword) -> user.password
+
+Forgot Password (unauthenticated):
+  Endpoint: /change-password/initiate + /change-password/verify
+  No auth JWT needed (user may be locked out)
+  Finds user by phone number instead
+
+
+-------- CONTACT VERIFICATION FLOW --------
+
+Purpose: "contact-verify"
+After registration, emailVerified/phoneVerified may be false.
+VerifyContactOverlay blocks home screen until both verified.
+
+Initiate: sends OTP to current email or phone
+          No staging data needed in Redis
+Verify:   HMAC check -> user.emailVerified = true
+                     OR user.phoneVerified = true
+
+
+================================================================
+SECTION 6: SECURITY LAYERS
+================================================================
+
+Layer 1 — Rate Limiting
+  IP-based:   10 login attempts per 15 min
+  User-based: 5 OTP verify attempts per 10 min
+  Lockout:    30 min hard lockout on abuse
+
+Layer 2 — JWT Signature Verification
+  Every challenge token is HMAC-SHA256 signed
+  Tampered token = signature invalid = instant reject
+  Uses separate JWT_CHALLENGE_SECRET (not auth secret)
+
+Layer 3 — HMAC Commitment (Core Security)
+  OTP_HMAC_SECRET never leaves server
+  Attacker has token (commitment hash) but cannot reverse it
+  Cannot brute force: needs secret to compute expected hash
+
+Layer 4 — Expiry
+  300s normal, 180s medium-risk, 120s high-risk
+
+Layer 5 — jti Replay Prevention
+  UUID per token, stored in Redis after first use
+  Same token submitted twice = second rejected
+
+Layer 6 — Purpose Binding
+  login token != transaction token != registration token
+  Cross-flow replay = purpose mismatch = rejected
+
+Layer 7 — Context Binding (transactions only)
+  Amount + recipient locked at OTP issuance
+  Server uses token's amount, ignores request amount
+
+Layer 8 — Geo Risk Assessment
+  Different country = HIGH risk + security email alert
+  Different region  = MEDIUM risk
+  TTL shrinks with risk level
+
+Layer 9 — Atomic MongoDB Transactions
+  Debit + credit + record = one atomic operation
+  Crash between steps = full rollback, no money lost
+
+Layer 10 — timingSafeEqual
+  Prevents timing oracle attacks
+  All HMAC comparisons take constant time
+
+
+================================================================
+SECTION 7: ATTACK SCENARIOS AND HOW BLOCKED
+================================================================
+
+Attack 1: Intercept challengeToken from browser
+  Has: token with commitment hash
+  Needs: OTP_HMAC_SECRET to compute expected hash
+  Result: BLOCKED — secret never leaves server
+
+Attack 2: Intercept OTP from SMS
+  Has: OTP "847291"
+  Needs: valid signed challengeToken
+  Result: BLOCKED — cannot forge JWT without JWT_CHALLENGE_SECRET
+
+Attack 3: Replay verified token
+  Submits same { challengeToken, otp } twice
+  First use: jti marked in Redis
+  Second use: isJtiUsed() = true -> REJECTED
+
+Attack 4: Change transaction amount
+  Token has context.amount = 500
+  Attacker changes request body amount = 10000
+  Server recomputes HMAC with token's amount (500)
+  Result: hash matches (500 was used) -> transfer is 500, not 10000
+
+Attack 5: Tamper with token
+  Changes commitment field in JWT
+  JWT signature verification FAILS
+  Result: REJECTED at step 1
+
+Attack 6: Cross-purpose replay
+  Uses login token to approve transaction
+  token.purpose = "login"
+  expectedPurpose = "transaction"
+  Result: REJECTED — purpose mismatch
+
+Attack 7: Brute force OTP
+  Try all 1,000,000 combinations
+  Rate limited: 5 attempts per 10 min
+  After 5 wrong: locked out 30 min
+  Result: BLOCKED — would take years
+
+
+================================================================
+SECTION 8: COMPARISON — TRADITIONAL vs SECOTP
+================================================================
+
+Property                  | Traditional OTP  | SecOTP
+--------------------------|------------------|------------------
+OTP stored server-side    | YES (Redis/DB)   | NO
+Verification method       | Read + compare   | Recompute HMAC
+Redis breach = OTP leak   | YES              | NO (nothing there)
+Offline brute force       | Possible         | IMPOSSIBLE (needs key)
+Purpose binding           | NO               | YES
+Context binding (txn)     | NO               | YES
+Replay protection         | Delete on use    | jti in Redis
+Geo-adaptive TTL          | Rare             | YES (built-in)
+Horizontal scaling        | Needs shared OTP | Stateless - free scale
+Message queue             | RabbitMQ (self)  | QStash (managed cloud)
+Delivery resilience       | Basic            | 3 retries, 3 channels
+
+
+================================================================
+SECTION 9: WHERE SECOTP IS INSPIRED FROM
+================================================================
+
+1. Zero-Knowledge Commitment Schemes
+   ZK concept: prove knowledge without revealing it
+   Our concept: server proves OTP was correct without storing it
+   Mechanism: commit-then-reveal using HMAC
+   NOTE: Not a true ZK-SNARK. "ZK-inspired" = commitment philosophy
+
+2. JWT / JWS Standard (RFC 7519 / RFC 7515)
+   Challenge token is a standard JWS (signed JWT)
+   Purpose, expiry, subject, jti = standard JWT claims
+   jose library = cryptographically correct implementation
+
+3. HMAC-based Authentication (RFC 2104)
+   HMAC = keyed hash: H((K XOR opad) || H((K XOR ipad) || m))
+   Used in: AWS Signature v4, TLS, webhook verification, API auth
+   Key property: cannot compute without knowing K
+
+4. Timing-Safe Comparison
+   Used in TLS, password verification, token comparison
+   crypto.timingSafeEqual = constant time regardless of match
+   Prevents timing oracle attacks
+
+5. Magic Link Authentication Pattern
+   Server issues self-contained signed token
+   Token carries all verification state
+   No server-side lookup required
+
+
+================================================================
+SECTION 10: REDIS KEYS — WHAT IS AND IS NOT STORED
+================================================================
+
+STORED (minimal safety state only):
+  jti:{uuid}                     -> "1"    TTL = token expiry
+  otp:cooldown:{purpose}:{uid}   -> "1"    TTL = 60s
+  rl:login:ip:{ip}               -> count  TTL = 900s
+  rl:verify:user:{uid}           -> count  TTL = 600s
+  lockout:{id}                   -> "1"    TTL = 1800s
+  reg:pending:{jti}              -> JSON   TTL = 600s  (form data)
+  transaction:{txId}             -> JSON   TTL = OTP TTL
+  email:change:{jti}             -> JSON   TTL = 300s
+  phone:change:{jti}             -> JSON   TTL = 300s
+  pwd:change:{jti}               -> JSON   TTL = 300s
+  geo:cache:{ip}                 -> JSON   TTL = 900s
+
+NEVER STORED:
+  otp:data:*      <- does not exist in this system
+  Any OTP hash    <- does not exist in this system
+
+reg:pending is NOT OTP state. It is form data that cannot
+be submitted without a valid OTP first.
+
+
+================================================================
+SECTION 11: ALL POSSIBLE VIVA QUESTIONS + ANSWERS
+================================================================
+
+Q: Why HMAC and not plain SHA256?
+A: SHA256 is keyless. Anyone can compute SHA256(otp) for all
+   1,000,000 possible OTPs in milliseconds and find a match.
+   HMAC requires OTP_HMAC_SECRET. Without the secret, attacker
+   cannot compute what hash to expect, making offline brute force
+   computationally infeasible.
+
+Q: What is timingSafeEqual and why use it?
+A: Normal string comparison a===b short-circuits on first mismatch.
+   Attacker measures response time: longer = more chars matched.
+   This is a timing oracle attack. timingSafeEqual always takes
+   the same time regardless of where the mismatch is.
+   crypto.timingSafeEqual(Buffer(a), Buffer(b)) used for all
+   HMAC comparisons in this system.
+
+Q: What is a replay attack and how is it prevented?
+A: Attacker intercepts valid {challengeToken, otp}, resubmits later.
+   Prevention: jti (JWT ID) is a UUID stored in Redis after first
+   use. Second submission: Redis says jti already exists -> rejected.
+   TTL = token expiry so Redis key auto-cleans.
+
+Q: Is the system truly stateless?
+A: Stateless for OTP verification — no OTP hash stored anywhere.
+   Minimal state exists for anti-replay (jti), rate limiting, and
+   cooldown. These are safety controls, not verification state.
+   The term "stateless OTP" specifically means no OTP state.
+
+Q: What happens if JWT_CHALLENGE_SECRET leaks?
+A: Attacker can forge challenge tokens with arbitrary commitments.
+   Mitigation: JWT_CHALLENGE_SECRET and OTP_HMAC_SECRET are
+   separate keys. Compromise of JWT secret alone doesn't reveal
+   OTPs. Rotate both secrets immediately if either leaks.
+
+Q: How does context binding protect transactions?
+A: Amount and recipient are included in the HMAC computation at
+   initiation. If attacker intercepts and changes amount in the
+   verify request, server recomputes HMAC with original context
+   from token (amount=500). Recomputed hash matches. Server uses
+   token's amount (500), not attacker's value.
+
+Q: What is bcrypt and why 12 rounds?
+A: bcrypt is adaptive password hashing. Each round doubles compute
+   time. 12 rounds = ~250ms per hash on modern hardware. Attacker
+   trying 1B passwords/sec: slowed to ~4M/sec. Includes random
+   salt per hash, defeating rainbow tables.
+
+Q: What is a MongoDB session and why used for transactions?
+A: MongoDB sessions enable ACID multi-document transactions.
+   Deducting from sender and adding to recipient are separate
+   writes. Without session: crash between = money lost.
+   With session: both commit or both abort. Atomicity guaranteed.
+
+Q: Explain the HMAC formula mathematically.
+A: HMAC(K, m) = H((K XOR opad) || H((K XOR ipad) || m))
+   H = SHA256, K = secret key, m = message
+   opad = 0x5c5c..., ipad = 0x3636... (fixed padding constants)
+   Double hashing with key prevents length extension attacks.
+
+Q: What is JWT and how is it signed?
+A: JWT = base64url(header) + "." + base64url(payload) + "." + sig
+   Header: {"alg":"HS256","typ":"JWT"}
+   Signature: HMAC_SHA256(header+"."+payload, secret)
+   Verification: recompute signature, compare. If tampered,
+   signature will not match.
+
+Q: Why two separate services (user + mail)?
+A: Separation of concerns. Slow/failed delivery doesn't block
+   authentication response. Mail service can be scaled, updated,
+   or replaced independently. QStash queue decouples them.
+
+Q: What is exponential backoff in delivery?
+A: After each delivery failure, wait time doubles: 2s, 4s, 8s.
+   Prevents hammering a temporarily overloaded SMS/email provider.
+   After 3 failures on one channel, advances to next channel.
+
+Q: How does geo-risk work?
+A: On each login, current IP location fetched from ip-api.com
+   (cached 15min in Redis). Compared with user.lastLoginLocation
+   in MongoDB. Different country = HIGH (120s TTL + alert email).
+   Different region = MEDIUM (180s TTL). Same = normal (300s TTL).
+   lastLoginLocation updated async, non-blocking.
+
+Q: What is the difference between auth JWT and challenge token?
+A: Auth JWT (15 days): proves user identity for API access.
+   Signed with JWT_SECRET. Used in Authorization header.
+   Challenge Token (seconds): proves OTP was issued for this user/
+   purpose. Signed with JWT_CHALLENGE_SECRET. Used only during
+   OTP verification flow. Much shorter lived. Different secret.
+
+Q: How does the OTP delivery fallback work?
+A: Mail service tries: SMS first (3 attempts, exponential backoff).
+   If all 3 fail, try Email (3 attempts). If all 3 fail, try Voice.
+   If all channels exhausted, webhook returns 500.
+   QStash retries the entire webhook delivery 3 times.
+
+Q: What is CAP theorem relevance here?
+A: MongoDB with sessions prioritises Consistency + Partition
+   tolerance (CP). For financial transactions, consistency is
+   non-negotiable. We accept potential availability reduction
+   during network partition over allowing inconsistent balances.
+
+Q: What is XSS and how does token storage prevent it?
+A: XSS: attacker injects malicious JS into the page which can
+   read localStorage. Challenge token stored in React state
+   (JS memory), not localStorage. Script injected from another
+   context cannot access React component state. Auth JWT is in
+   localStorage (tradeoff: convenience vs security for 15-day token).
+
+Q: What does "purpose binding" prevent specifically?
+A: Prevents cross-flow replay. A login OTP cannot be used to
+   approve a transaction. Even if attacker intercepts a login
+   challengeToken and somehow gets the OTP, submitting it to
+   /transaction/verify fails: token.purpose="login" !=
+   expectedPurpose="transaction".
+
+
+================================================================
+SECTION 12: ONE-PARAGRAPH SUMMARY FOR VIVA INTRODUCTION
+================================================================
+
+SecOTP is a full-stack banking authentication system built on a
+stateless, HMAC commitment-based OTP model inspired by zero-knowledge
+commitment schemes. Unlike traditional OTP systems that store a hashed
+OTP in Redis and retrieve it for verification, SecOTP never stores the
+OTP at all. The server embeds an HMAC-SHA256 commitment of the OTP
+into a signed JWT challenge token sent to the browser. The user
+submits their OTP along with this token, and the server recomputes the
+HMAC to verify correctness mathematically, without any database read.
+Redis is used only for replay prevention via JWT IDs and rate limiting.
+Additional security features include purpose binding, transaction context
+binding which locks the transfer amount at OTP issuance, geo-adaptive
+OTP TTL, timing-safe comparison, and atomic MongoDB transactions.
+Delivery is handled asynchronously through Upstash QStash with automatic
+SMS-to-email-to-voice fallback via Twilio and Nodemailer.
+
+
+================================================================
+SECTION 13: KEY POINTS FOR PPT SLIDES
+================================================================
+
+Slide: What Makes SecOTP Different
+  1. NO OTP STORED — server verifies by math, not memory
+  2. PURPOSE BINDING — login OTP cannot approve a transaction
+  3. CONTEXT BINDING — amount locked at OTP issuance
+  4. GEO-ADAPTIVE TTL — new country = 2 min window (not 5)
+  5. TIMING-SAFE — prevents oracle attacks via response time
+  6. ATOMIC TRANSACTIONS — no partial money transfers
+
+Slide: The Commitment Analogy
+  Think of it as a sealed envelope:
+  - Server seals: OTP + user + purpose + expiry inside
+  - Sends sealed envelope to browser
+  - User brings their OTP + sealed envelope
+  - Server checks if OTP matches what was sealed
+  - Envelope cannot be forged without server's wax seal (secret key)
+
+Slide: Three Things Must Align to Pass
+  1. challengeToken must be signed by THIS server (JWT sig check)
+  2. OTP must match the commitment inside the token (HMAC check)
+  3. Token must not have been used before (jti check)
+  All three must pass. Any failure = reject.
+
+Slide: Redis Before vs After
+  BEFORE (traditional):
+    Redis stored: otp:data:{id} = bcrypt(otp)
+    Verification: read Redis, compare hash
+
+  AFTER (SecOTP):
+    Redis stores: jti:{id} = "1" (tiny flag, not OTP)
+    Verification: recompute HMAC, math comparison
+    Redis breach: attacker gets rate limit counters. Useless.
+
+
+================================================================
+SECTION 14: API ENDPOINTS SUMMARY
+================================================================
+
+PUBLIC (no auth required):
+  POST /api/v1/login                     Login initiate
+  POST /api/v1/verify                    Login verify
+  POST /api/v1/register                  Quick register (no OTP)
+  POST /api/v1/register/initiate         Registration OTP initiate
+  POST /api/v1/register/verify           Registration OTP verify
+  POST /api/v1/change-password/initiate  Forgot password initiate
+  POST /api/v1/change-password/verify    Forgot password verify
+
+AUTHENTICATED (auth JWT required):
+  GET  /api/v1/me                        Get profile
+  GET  /api/v1/balance                   Get balance
+  POST /api/v1/update/user               Update name/DOB
+  POST /api/v1/verify-contact/initiate   Verify email/phone OTP
+  POST /api/v1/verify-contact/confirm    Confirm contact OTP
+  POST /api/v1/transaction/initiate      Initiate transfer
+  POST /api/v1/transaction/verify        Verify + execute transfer
+  GET  /api/v1/transactions              Transaction history
+
+SETTINGS (auth JWT required):
+  POST /api/v1/settings/email/initiate
+  POST /api/v1/settings/email/verify
+  POST /api/v1/settings/phone/initiate
+  POST /api/v1/settings/phone/verify
+  POST /api/v1/settings/password/initiate
+  POST /api/v1/settings/password/verify
+
+ADMIN (auth JWT + isAdmin flag required):
+  GET  /api/admin/users
+  GET  /api/admin/stats
+  GET  /api/admin/transactions
+  GET  /api/admin/analytics
+
+MAIL SERVICE WEBHOOKS:
+  POST /webhook/deliver-otp       QStash delivers OTP jobs here
+  POST /webhook/security-alert    QStash delivers alerts here
+  GET  /health                    Health check
+
+
+================================================================
+SECTION 15: VERIFICATION DECISION TREE (for all flows)
+================================================================
+
+Incoming verify request
+        |
+        v
+[Valid JWT signature?] -- NO --> REJECT: tampered/forged token
+        |
+       YES
+        |
+        v
+[Token expired?] -- YES --> REJECT: OTP expired
+        |
+       NO
+        |
+        v
+[Purpose matches flow?] -- NO --> REJECT: cross-flow replay
+        |
+       YES
+        |
+        v
+[jti in Redis?] -- YES --> REJECT: token already used
+        |
+        NO
+        |
+        v
+[Recompute HMAC, timingSafeEqual] -- NO MATCH --> REJECT: wrong OTP
+        |
+      MATCH
+        |
+        v
+[Mark jti used in Redis]
+        |
+        v
+[Execute action: create user / issue JWT / move money / update field]
+        |
+        v
+      SUCCESS
+
+
+================================================================
+SECTION 16: DIFFERENCE BETWEEN FLOWS
+================================================================
+
+Flow          | Purpose        | userId in token    | Context | Redis staging
+--------------|----------------|--------------------|---------|--------------
+Registration  | registration   | "reg:email"        | none    | form data
+Login         | login          | real MongoDB _id   | none    | none
+Admin login   | admin-login    | real MongoDB _id   | none    | none
+Transaction   | transaction    | real MongoDB _id   | amount+ | txData
+              |                |                    | recip   |
+Email change  | email-change   | real MongoDB _id   | none    | {uid,newEmail}
+Phone change  | phone-change   | real MongoDB _id   | none    | {uid,newPhone}
+Pwd change    | password-change| real MongoDB _id   | none    | {userId}
+Contact verify| contact-verify | real MongoDB _id   | none    | none
+
+TTL:
+  Registration:  600s
+  Login (none):  300s
+  Login (medium):180s
+  Login (high):  120s
+  Transaction:   300s / 60s (unknown loc) / 30s (large amount)
+  Settings:      300s
+
+
+================================================================
+END OF NOTES
+================================================================

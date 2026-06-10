@@ -1,42 +1,30 @@
-/**
- * accountSettings.ts
- *
- * Authenticated account-settings flows (all routes require isAuth):
- *
- *  Email change:    /settings/email/initiate    → /settings/email/verify
- *  Phone change:    /settings/phone/initiate    → /settings/phone/verify
- *  Password change: /settings/password/initiate → /settings/password/verify
- *
- * Redis keys:
- *   email:change:{otpId}  = { userId, newEmail }   EX 300
- *   phone:change:{otpId}  = { userId, newPhone }   EX 300
- *   pwd:change:{otpId}    = { userId }              EX 300
- */
-
 import TryCatch from "../config/TryCatch.js";
-import { redisClient } from "../index.js";
+import { redis } from "../config/upstashRedis.js";
 import { User } from "../model/User.js";
 import {
-  createOTP,
-  verifyOTP,
+  generateOTP,
+  createChallenge,
+  getJtiFromToken,
+  verifyChallenge,
+  isJtiUsed,
+  markJtiUsed,
   isOnResendCooldown,
   setResendCooldown,
 } from "../services/otpService.js";
 import {
   resolveChannels,
   publishOTPDelivery,
+  publishSecurityAlert,
 } from "../services/deliveryService.js";
-import { publishToQueue } from "../config/rabbitmq.js";
 import { extractClientIP } from "../services/securityService.js";
 import type { AuthenticatedRequest } from "../middleware/isAuth.js";
 import type { Response } from "express";
 
-const OTP_TTL = 300; // 5 minutes
+const OTP_TTL = 300;
 
-// ─── Key helpers ───────────────────────────────────────────────────────────────
-const emailChangeKey    = (otpId: string) => `email:change:${otpId}`;
-const phoneChangeKey    = (otpId: string) => `phone:change:${otpId}`;
-const pwdChangeKey      = (otpId: string) => `pwd:change:${otpId}`;
+const emailChangeKey = (jti: string) => `email:change:${jti}`;
+const phoneChangeKey = (jti: string) => `phone:change:${jti}`;
+const pwdChangeKey   = (jti: string) => `pwd:change:${jti}`;
 
 // ══════════════════════════════════════════════════════════════════════════════
 // EMAIL CHANGE
@@ -54,11 +42,9 @@ export const initiateEmailChange = TryCatch(
     const user = await User.findById(req.user?._id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    // Verify current password
     const isValid = await user.comparePassword(password);
     if (!isValid) return res.status(401).json({ message: "Password is incorrect" });
 
-    // Check new email is not taken
     const taken = await User.findOne({ email: normalized });
     if (taken) return res.status(400).json({ message: "This email is already in use" });
 
@@ -71,46 +57,30 @@ export const initiateEmailChange = TryCatch(
       });
     }
 
-    const channels = ["email"] as any; // Send OTP to the NEW email to prove ownership
-    const { otpId, plainOtp } = await createOTP(
+    const otp = generateOTP();
+    const challengeToken = await createChallenge({
       userId,
-      normalized, // OTP goes to the new address
-      channels,
-      "contact-verification",
-      OTP_TTL
-    );
+      purpose:    "email-change",
+      otp,
+      channel:    "email",
+      ttlSeconds: OTP_TTL,
+    });
 
     await setResendCooldown(userId, "email-change");
 
-    // Persist pending change
-    await redisClient.set(
-      emailChangeKey(otpId),
-      JSON.stringify({ userId, newEmail: normalized }),
-      { EX: OTP_TTL }
-    );
+    const jti = getJtiFromToken(challengeToken);
+    await redis.set(emailChangeKey(jti), JSON.stringify({ userId, newEmail: normalized }), { ex: OTP_TTL });
 
-    const published = await publishOTPDelivery({
-      otpId,
-      email:    normalized,
-      otp:      plainOtp,
-      subject:  "Verify your new email — SecOTP",
-      body:     `Your OTP to confirm your new email is ${plainOtp}. Valid for 5 minutes.`,
-      channels,
-      currentChannelIndex: 0,
-      retryCount: 0,
-      userName:    user.name,
-      context:     "contact-verification",
-      contactType: "email",
+    await publishOTPDelivery({
+      otp,
+      channel:   "email",
+      recipient: { email: normalized },
+      purpose:   "email-change",
     });
 
-    if (!published) {
-      await redisClient.del(emailChangeKey(otpId));
-      return res.status(500).json({ message: "Failed to send OTP. Please try again." });
-    }
-
     return res.status(200).json({
-      message: "OTP sent to your new email address",
-      otpId,
+      message:         "OTP sent to your new email address",
+      challengeToken,
       deliveryChannel: "email",
     });
   }
@@ -118,30 +88,35 @@ export const initiateEmailChange = TryCatch(
 
 export const verifyEmailChange = TryCatch(
   async (req: AuthenticatedRequest, res: Response) => {
-    const { otpId, otp } = req.body;
+    const { challengeToken, otp } = req.body;
 
-    if (!otpId || !otp) {
-      return res.status(400).json({ message: "otpId and otp are required" });
+    if (!challengeToken || !otp) {
+      return res.status(400).json({ message: "challengeToken and otp are required" });
     }
 
-    const result = await verifyOTP(otpId, otp);
-    if (!result.ok) {
-      const messages: Record<string, string> = {
-        not_found:    "OTP not found or expired. Please request a new one.",
-        expired:      "OTP has expired. Please request a new one.",
-        max_attempts: "Too many failed attempts. Please request a new OTP.",
-        wrong_otp:    "Incorrect OTP. Please try again.",
-      };
-      return res.status(400).json({ message: messages[result.reason] ?? "Verification failed" });
+    const result = await verifyChallenge({
+      token:           challengeToken,
+      submittedOtp:    otp,
+      expectedPurpose: "email-change",
+    });
+
+    if (!result.valid) {
+      return res.status(401).json({ message: "Invalid or expired OTP" });
     }
 
-    const raw = await redisClient.get(emailChangeKey(otpId));
-    if (!raw) {
+    const alreadyUsed = await isJtiUsed(result.jti!);
+    if (alreadyUsed) {
+      return res.status(401).json({ message: "Token already used" });
+    }
+
+    const emailData = await redis.get<{ userId: string; newEmail: string }>(emailChangeKey(result.jti!));
+    if (!emailData) {
       return res.status(400).json({ message: "Session expired. Please start again." });
     }
 
-    const { userId, newEmail } = JSON.parse(raw) as { userId: string; newEmail: string };
-    await redisClient.del(emailChangeKey(otpId));
+    await markJtiUsed(result.jti!, result.exp!);
+    const { userId, newEmail } = emailData;
+    await redis.del(emailChangeKey(result.jti!));
 
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: "User not found" });
@@ -173,7 +148,6 @@ export const initiatePhoneChange = TryCatch(
     const isValid = await user.comparePassword(password);
     if (!isValid) return res.status(401).json({ message: "Password is incorrect" });
 
-    // Check new phone is not taken
     const taken = await User.findOne({ phoneNumber: normalized });
     if (taken) return res.status(400).json({ message: "This phone number is already in use" });
 
@@ -187,81 +161,73 @@ export const initiatePhoneChange = TryCatch(
     }
 
     const channels = resolveChannels(normalized, false);
-    const { otpId, plainOtp } = await createOTP(
+    const channel  = channels[0];
+
+    const otp = generateOTP();
+    const challengeToken = await createChallenge({
       userId,
-      user.email,
-      channels,
-      "contact-verification",
-      OTP_TTL
-    );
+      purpose:    "phone-change",
+      otp,
+      channel,
+      ttlSeconds: OTP_TTL,
+    });
 
     await setResendCooldown(userId, "phone-change");
 
-    await redisClient.set(
-      phoneChangeKey(otpId),
-      JSON.stringify({ userId, newPhone: normalized }),
-      { EX: OTP_TTL }
-    );
+    const jti = getJtiFromToken(challengeToken);
+    await redis.set(phoneChangeKey(jti), JSON.stringify({ userId, newPhone: normalized }), { ex: OTP_TTL });
 
-    const published = await publishOTPDelivery({
-      otpId,
-      email:    user.email,
-      phone:    normalized,
-      otp:      plainOtp,
-      subject:  "Verify your new phone — SecOTP",
-      body:     `Your OTP to confirm your new phone number is ${plainOtp}. Valid for 5 minutes.`,
-      channels,
-      currentChannelIndex: 0,
-      retryCount: 0,
-      userName:    user.name,
-      context:     "contact-verification",
-      contactType: "phone",
+    await publishOTPDelivery({
+      otp,
+      channel,
+      recipient: { email: user.email, phoneNumber: normalized },
+      purpose:   "phone-change",
     });
 
-    if (!published) {
-      await redisClient.del(phoneChangeKey(otpId));
-      return res.status(500).json({ message: "Failed to send OTP. Please try again." });
-    }
-
     return res.status(200).json({
-      message: "OTP sent to your new phone number",
-      otpId,
-      deliveryChannel: channels[0],
+      message:         "OTP sent to your new phone number",
+      challengeToken,
+      deliveryChannel: channel,
     });
   }
 );
 
 export const verifyPhoneChange = TryCatch(
   async (req: AuthenticatedRequest, res: Response) => {
-    const { otpId, otp } = req.body;
+    const { challengeToken, otp } = req.body;
 
-    if (!otpId || !otp) {
-      return res.status(400).json({ message: "otpId and otp are required" });
+    if (!challengeToken || !otp) {
+      return res.status(400).json({ message: "challengeToken and otp are required" });
     }
 
-    const result = await verifyOTP(otpId, otp);
-    if (!result.ok) {
-      const messages: Record<string, string> = {
-        not_found:    "OTP not found or expired. Please request a new one.",
-        expired:      "OTP has expired. Please request a new one.",
-        max_attempts: "Too many failed attempts. Please request a new OTP.",
-        wrong_otp:    "Incorrect OTP. Please try again.",
-      };
-      return res.status(400).json({ message: messages[result.reason] ?? "Verification failed" });
+    const result = await verifyChallenge({
+      token:           challengeToken,
+      submittedOtp:    otp,
+      expectedPurpose: "phone-change",
+    });
+
+    if (!result.valid) {
+      return res.status(401).json({ message: "Invalid or expired OTP" });
     }
 
-    const raw = await redisClient.get(phoneChangeKey(otpId));
-    if (!raw) {
+    const alreadyUsed = await isJtiUsed(result.jti!);
+    if (alreadyUsed) {
+      return res.status(401).json({ message: "Token already used" });
+    }
+
+    const phoneData = await redis.get<{ userId: string; newPhone: string }>(phoneChangeKey(result.jti!));
+    if (!phoneData) {
       return res.status(400).json({ message: "Session expired. Please start again." });
     }
 
-    const { userId, newPhone } = JSON.parse(raw) as { userId: string; newPhone: string };
-    await redisClient.del(phoneChangeKey(otpId));
+    await markJtiUsed(result.jti!, result.exp!);
+    const { userId, newPhone } = phoneData;
+    await redis.del(phoneChangeKey(result.jti!));
 
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    user.phoneNumber = newPhone;
+    user.phoneNumber  = newPhone;
     user.phoneVerified = true;
     await user.save();
 
@@ -270,7 +236,7 @@ export const verifyPhoneChange = TryCatch(
 );
 
 // ══════════════════════════════════════════════════════════════════════════════
-// PASSWORD CHANGE (authenticated user — knows their current password)
+// PASSWORD CHANGE (authenticated)
 // ══════════════════════════════════════════════════════════════════════════════
 
 export const initiatePasswordChangeSetting = TryCatch(
@@ -296,55 +262,43 @@ export const initiatePasswordChangeSetting = TryCatch(
     }
 
     const channels = resolveChannels(user.phoneNumber ?? undefined, false);
-    const { otpId, plainOtp } = await createOTP(
+    const channel  = channels[0];
+
+    const otp = generateOTP();
+    const challengeToken = await createChallenge({
       userId,
-      user.email,
-      channels,
-      "login",
-      OTP_TTL
-    );
+      purpose:    "password-change",
+      otp,
+      channel,
+      ttlSeconds: OTP_TTL,
+    });
 
     await setResendCooldown(userId, "settings-password");
 
-    await redisClient.set(
-      pwdChangeKey(otpId),
-      JSON.stringify({ userId }),
-      { EX: OTP_TTL }
-    );
+    const jti = getJtiFromToken(challengeToken);
+    await redis.set(pwdChangeKey(jti), JSON.stringify({ userId }), { ex: OTP_TTL });
 
-    const published = await publishOTPDelivery({
-      otpId,
-      email:    user.email,
-      phone:    user.phoneNumber ?? undefined,
-      otp:      plainOtp,
-      subject:  "Password Change OTP — SecOTP",
-      body:     `Your OTP to change your password is ${plainOtp}. Valid for 5 minutes. Do not share.`,
-      channels,
-      currentChannelIndex: 0,
-      retryCount: 0,
-      userName: user.name,
-      context:  "login",
+    await publishOTPDelivery({
+      otp,
+      channel,
+      recipient: { email: user.email, phoneNumber: user.phoneNumber ?? undefined },
+      purpose:   "password-change",
     });
 
-    if (!published) {
-      await redisClient.del(pwdChangeKey(otpId));
-      return res.status(500).json({ message: "Failed to send OTP. Please try again." });
-    }
-
     return res.status(200).json({
-      message: "OTP sent to your registered contact",
-      otpId,
-      deliveryChannel: channels[0],
+      message:         "OTP sent to your registered contact",
+      challengeToken,
+      deliveryChannel: channel,
     });
   }
 );
 
 export const verifyPasswordChangeSetting = TryCatch(
   async (req: AuthenticatedRequest, res: Response) => {
-    const { otpId, otp, newPassword, confirmPassword } = req.body;
+    const { challengeToken, otp, newPassword, confirmPassword } = req.body;
     const clientIP = extractClientIP(req as any);
 
-    if (!otpId || !otp || !newPassword || !confirmPassword) {
+    if (!challengeToken || !otp || !newPassword || !confirmPassword) {
       return res.status(400).json({ message: "All fields are required" });
     }
     if (newPassword !== confirmPassword) {
@@ -354,24 +308,29 @@ export const verifyPasswordChangeSetting = TryCatch(
       return res.status(400).json({ message: "Password must be at least 8 characters" });
     }
 
-    const result = await verifyOTP(otpId, otp);
-    if (!result.ok) {
-      const messages: Record<string, string> = {
-        not_found:    "OTP not found or expired. Please request a new one.",
-        expired:      "OTP has expired. Please request a new one.",
-        max_attempts: "Too many failed attempts. Please request a new OTP.",
-        wrong_otp:    "Incorrect OTP. Please try again.",
-      };
-      return res.status(400).json({ message: messages[result.reason] ?? "Verification failed" });
+    const result = await verifyChallenge({
+      token:           challengeToken,
+      submittedOtp:    otp,
+      expectedPurpose: "password-change",
+    });
+
+    if (!result.valid) {
+      return res.status(401).json({ message: "Invalid or expired OTP" });
     }
 
-    const raw = await redisClient.get(pwdChangeKey(otpId));
-    if (!raw) {
+    const alreadyUsed = await isJtiUsed(result.jti!);
+    if (alreadyUsed) {
+      return res.status(401).json({ message: "Token already used" });
+    }
+
+    const pwdData = await redis.get<{ userId: string }>(pwdChangeKey(result.jti!));
+    if (!pwdData) {
       return res.status(400).json({ message: "Session expired. Please start again." });
     }
 
-    const { userId } = JSON.parse(raw) as { userId: string };
-    await redisClient.del(pwdChangeKey(otpId));
+    await markJtiUsed(result.jti!, result.exp!);
+    const { userId } = pwdData;
+    await redis.del(pwdChangeKey(result.jti!));
 
     const user = await User.findById(userId);
     if (!user) return res.status(404).json({ message: "User not found" });
@@ -379,12 +338,10 @@ export const verifyPasswordChangeSetting = TryCatch(
     user.password = newPassword;
     await user.save();
 
-    await publishToQueue("send-security-alert", {
+    publishSecurityAlert({
       type:     "password_changed",
       email:    user.email,
-      subject:  "🔑 Your SecOTP Password Was Changed",
-      body:     `Hello ${user.name}, your password was changed successfully.`,
-      userName: user.name,
+      name:     user.name,
       ip:       clientIP,
       location: user.lastLoginLocation
         ? `${user.lastLoginLocation.city}, ${user.lastLoginLocation.country}`

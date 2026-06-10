@@ -1,210 +1,133 @@
-/**
- * otpService.ts
- *
- * Production-grade OTP management:
- * - UUID-based otpId (never expose raw OTP in URLs or logs)
- * - bcrypt-hashed OTP storage (plain text never persisted)
- * - Attempt counter with lockout at 5 failures
- * - Resend cooldown (60 sec) stored separately
- * - Delivery state tracked per otpId
- */
-
+import { createHmac, timingSafeEqual } from "crypto";
 import { v4 as uuidv4 } from "uuid";
-import bcrypt from "bcryptjs";
-import { redisClient } from "../index.js";
-import type { OTPChannel } from "./deliveryService.js";
+import { SignJWT, jwtVerify, decodeJwt } from "jose";
+import { redis } from "../config/upstashRedis.js";
 
-// ─── Constants ─────────────────────────────────────────────────────────────────
-const OTP_HASH_ROUNDS    = 10;
-const MAX_ATTEMPTS       = 5;
-const RESEND_COOLDOWN_S  = 60;   // seconds before user can resend
+const RESEND_COOLDOWN_S = 60;
 
-// ─── Redis key helpers ─────────────────────────────────────────────────────────
-const otpKey      = (otpId: string) => `otp:data:${otpId}`;
-const cooldownKey = (userId: string, context: string) =>
-  `otp:cooldown:${context}:${userId}`;
-const deliveryKey = (otpId: string) => `otp:delivery:${otpId}`;
+const cooldownKey = (userId: string, ctx: string) => `otp:cooldown:${ctx}:${userId}`;
 
-// ─── Types ─────────────────────────────────────────────────────────────────────
-export interface OTPRecord {
-  hashedOtp: string;
+const jwtSecret = () => new TextEncoder().encode(process.env.JWT_CHALLENGE_SECRET!);
+
+export function generateOTP(): string {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+interface TransactionContext {
+  amount: number;
+  recipientAccountNumber: string;
+  transactionId: string;
+}
+
+interface CreateChallengeParams {
   userId: string;
-  email: string;
-  attempts: number;
-  expiresAt: number; // unix ms
-  channels: OTPChannel[];
-  currentChannelIndex: number;
-  context: "login" | "admin-login" | "transaction" | "registration" | "contact-verification";
+  purpose: string;
+  otp: string;
+  channel: string;
+  ttlSeconds: number;
+  context?: TransactionContext;
 }
 
-export type DeliveryStatus = "pending" | "delivered" | "failed";
-
-export interface DeliveryRecord {
-  status: DeliveryStatus;
-  channel: OTPChannel | null;
-  failedChannels: OTPChannel[];
-  attempts: number;          // delivery attempts on current channel
-  updatedAt: number;
-}
-
-export interface CreateOTPResult {
-  otpId: string;
-  plainOtp: string;          // only returned once, never stored plain
-  expiresAt: number;
-}
-
-// ─── Create OTP ────────────────────────────────────────────────────────────────
-export async function createOTP(
+function computeCommitment(
   userId: string,
-  email: string,
-  channels: OTPChannel[],
-  context: OTPRecord["context"],
-  ttlSeconds: number
-): Promise<CreateOTPResult> {
-  const otpId    = uuidv4();
-  const plainOtp = String(Math.floor(100000 + Math.random() * 900000));
-  const hashedOtp = await bcrypt.hash(plainOtp, OTP_HASH_ROUNDS);
-  const expiresAt = Date.now() + ttlSeconds * 1000;
-
-  const record: OTPRecord = {
-    hashedOtp,
-    userId,
-    email,
-    attempts: 0,
-    expiresAt,
-    channels,
-    currentChannelIndex: 0,
-    context,
-  };
-
-  const deliveryRecord: DeliveryRecord = {
-    status: "pending",
-    channel: channels[0] ?? null,
-    failedChannels: [],
-    attempts: 0,
-    updatedAt: Date.now(),
-  };
-
-  // Pipeline: both writes atomic
-  await redisClient
-    .multi()
-    .set(otpKey(otpId), JSON.stringify(record), { EX: ttlSeconds })
-    .set(deliveryKey(otpId), JSON.stringify(deliveryRecord), {
-      EX: ttlSeconds + 120, // a bit longer than OTP TTL for tracking
-    })
-    .exec();
-
-  return { otpId, plainOtp, expiresAt };
+  otp: string,
+  jti: string,
+  exp: number,
+  purpose: string,
+  context?: object
+): string {
+  const contextStr = context ? JSON.stringify(context) : "";
+  const payload = `${userId}${otp}${jti}${exp}${purpose}${contextStr}`;
+  return createHmac("sha256", process.env.OTP_HMAC_SECRET!).update(payload).digest("hex");
 }
 
-// ─── Get OTP record ────────────────────────────────────────────────────────────
-export async function getOTPRecord(otpId: string): Promise<OTPRecord | null> {
-  const raw = await redisClient.get(otpKey(otpId));
-  if (!raw) return null;
-  return JSON.parse(raw) as OTPRecord;
+export async function createChallenge(params: CreateChallengeParams): Promise<string> {
+  const { userId, purpose, otp, channel, ttlSeconds, context } = params;
+  const jti = uuidv4();
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const commitment = computeCommitment(userId, otp, jti, exp, purpose, context);
+
+  const token = await new SignJWT({
+    purpose,
+    channel,
+    commitment,
+    ...(context && { context }),
+  })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(userId)
+    .setJti(jti)
+    .setExpirationTime(exp)
+    .sign(jwtSecret());
+
+  return token;
 }
 
-// ─── Verify OTP ────────────────────────────────────────────────────────────────
-export type VerifyResult =
-  | { ok: true; record: OTPRecord }
-  | { ok: false; reason: "not_found" | "expired" | "max_attempts" | "wrong_otp" };
+export function getJtiFromToken(token: string): string {
+  const payload = decodeJwt(token);
+  return payload.jti as string;
+}
 
-export async function verifyOTP(
-  otpId: string,
-  plainOtp: string
-): Promise<VerifyResult> {
-  const record = await getOTPRecord(otpId);
+interface VerifyChallengeParams {
+  token: string;
+  submittedOtp: string;
+  expectedPurpose: string;
+}
 
-  if (!record) return { ok: false, reason: "not_found" };
-  if (Date.now() > record.expiresAt) return { ok: false, reason: "expired" };
-  if (record.attempts >= MAX_ATTEMPTS) return { ok: false, reason: "max_attempts" };
+export interface VerifyChallengeResult {
+  valid: boolean;
+  userId?: string;
+  jti?: string;
+  exp?: number;
+}
 
-  const match = await bcrypt.compare(plainOtp, record.hashedOtp);
+export async function verifyChallenge(params: VerifyChallengeParams): Promise<VerifyChallengeResult> {
+  const { token, submittedOtp, expectedPurpose } = params;
+  try {
+    const { payload } = await jwtVerify(token, jwtSecret());
 
-  if (!match) {
-    // Increment attempt counter
-    record.attempts += 1;
+    const sub = payload.sub as string;
+    const jti = payload.jti as string;
+    const exp = payload.exp as number;
+    const purpose = (payload as Record<string, unknown>).purpose as string;
+    const commitment = (payload as Record<string, unknown>).commitment as string;
+    const context = (payload as Record<string, unknown>).context as object | undefined;
 
-    if (record.attempts >= MAX_ATTEMPTS) {
-      // Delete OTP — user must request a new one
-      await redisClient.del(otpKey(otpId));
-    } else {
-      const remaining = Math.ceil((record.expiresAt - Date.now()) / 1000);
-      await redisClient.set(otpKey(otpId), JSON.stringify(record), {
-        EX: Math.max(remaining, 1),
-      });
-    }
+    if (purpose !== expectedPurpose) return { valid: false };
+    if (!commitment || !sub || !jti || !exp) return { valid: false };
 
-    return { ok: false, reason: "wrong_otp" };
+    const recomputed = computeCommitment(sub, submittedOtp, jti, exp, purpose, context);
+
+    const a = Buffer.from(commitment, "hex");
+    const b = Buffer.from(recomputed, "hex");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return { valid: false };
+
+    return { valid: true, userId: sub, jti, exp };
+  } catch {
+    return { valid: false };
   }
-
-  // ✅ Correct — delete OTP to prevent replay
-  await redisClient.del(otpKey(otpId));
-
-  return { ok: true, record };
 }
 
-// ─── Resend cooldown ───────────────────────────────────────────────────────────
+export async function markJtiUsed(jti: string, exp: number): Promise<void> {
+  const ttl = exp - Math.floor(Date.now() / 1000);
+  if (ttl > 0) {
+    await redis.set(`jti:${jti}`, "1", { ex: ttl });
+  }
+}
+
+export async function isJtiUsed(jti: string): Promise<boolean> {
+  const result = await redis.exists(`jti:${jti}`);
+  return result > 0;
+}
+
 export async function isOnResendCooldown(
   userId: string,
   context: string
 ): Promise<{ blocked: boolean; ttlSeconds: number }> {
   const key = cooldownKey(userId, context);
-  const ttl = await redisClient.ttl(key);
+  const ttl = await redis.ttl(key);
   return { blocked: ttl > 0, ttlSeconds: ttl > 0 ? ttl : 0 };
 }
 
-export async function setResendCooldown(
-  userId: string,
-  context: string
-): Promise<void> {
-  await redisClient.set(cooldownKey(userId, context), "1", {
-    EX: RESEND_COOLDOWN_S,
-  });
-}
-
-// ─── Delivery tracking ─────────────────────────────────────────────────────────
-export async function getDeliveryRecord(
-  otpId: string
-): Promise<DeliveryRecord | null> {
-  const raw = await redisClient.get(deliveryKey(otpId));
-  if (!raw) return null;
-  return JSON.parse(raw) as DeliveryRecord;
-}
-
-export async function updateDeliveryRecord(
-  otpId: string,
-  update: Partial<DeliveryRecord>,
-  ttlSeconds = 3600
-): Promise<void> {
-  const existing = await getDeliveryRecord(otpId);
-  const updated: DeliveryRecord = {
-    ...(existing ?? {
-      status: "pending",
-      channel: null,
-      failedChannels: [],
-      attempts: 0,
-      updatedAt: Date.now(),
-    }),
-    ...update,
-    updatedAt: Date.now(),
-  };
-  await redisClient.set(deliveryKey(otpId), JSON.stringify(updated), {
-    EX: ttlSeconds,
-  });
-}
-
-// ─── Update channel index after fallback ──────────────────────────────────────
-export async function advanceOTPChannel(otpId: string): Promise<OTPRecord | null> {
-  const record = await getOTPRecord(otpId);
-  if (!record) return null;
-
-  record.currentChannelIndex += 1;
-  const remaining = Math.ceil((record.expiresAt - Date.now()) / 1000);
-  if (remaining <= 0) return null;
-
-  await redisClient.set(otpKey(otpId), JSON.stringify(record), {
-    EX: remaining,
-  });
-  return record;
+export async function setResendCooldown(userId: string, context: string): Promise<void> {
+  await redis.set(cooldownKey(userId, context), "1", { ex: RESEND_COOLDOWN_S });
 }

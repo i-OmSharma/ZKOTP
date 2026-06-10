@@ -68,8 +68,9 @@ export const SignUp = () => {
 
       navigate("/verify-registration", {
         state: {
-          otpId:           response.otpId,
+          challengeToken:  response.challengeToken,
           email:           formData.email.toLowerCase().trim(),
+          phoneNumber:     selectedPrefix + formData.phone.trim(),
           deliveryChannel: response.deliveryChannel ?? "email",
         },
       });

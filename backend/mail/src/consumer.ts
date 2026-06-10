@@ -1,79 +1,37 @@
-/**
- * consumer.ts — Delivery Orchestrator
- *
- * Consumes from two queues:
- *   send-otp           → OTP delivery with retry + channel fallback
- *   send-security-alert → One-shot alert emails (no retry)
- *
- * Retry strategy per channel:
- *   - Max 3 attempts on current channel (with 2s/4s/8s backoff)
- *   - On 3rd failure → advance to next channel, republish
- *   - If all channels exhausted → mark delivery as failed, nack without requeue
- *
- * Delivery status is tracked in Redis via otp:delivery:{otpId}
- */
-
-import amqp from "amqplib";
-import nodemailer from "nodemailer";
 import dotenv from "dotenv";
-import { sendSMS, sendVoiceOTP } from "./sms.js";
+import nodemailer from "nodemailer";
 import {
   loginOTPTemplate,
-  transactionOTPTemplate,
-  registrationOTPTemplate,
+  passwordChangedTemplate,
   registrationSuccessTemplate,
   securityAlertTemplate,
-  contactVerificationTemplate,
-  passwordChangedTemplate,
 } from "./templates.js";
+import { sendSMS, sendVoiceOTP } from "./sms.js";
 
 dotenv.config();
 
-// ─── Types ─────────────────────────────────────────────────────────────────────
 type OTPChannel = "sms" | "email" | "voice";
 
-interface OTPDeliveryMessage {
-  otpId:               string;
-  email:               string;
-  phone?:              string;
-  otp:                 string;
-  subject:             string;
-  body:                string;
-  channels:            OTPChannel[];
-  currentChannelIndex: number;
-  retryCount:          number;   // attempts on current channel
-  // Template-selection fields
-  userName?:           string;
-  context?:            string;
-  location?:           string;
-  channel?:            string;
-  amount?:             number;
-  recipientAccount?:   string;
-  contactType?:        "email" | "phone";
+export interface OTPDeliveryPayload {
+  otp: string;
+  channel: OTPChannel;
+  recipient: {
+    email?: string;
+    phoneNumber?: string;
+  };
+  purpose: string;
 }
 
-interface SecurityAlertMessage {
-  type:           "security_alert" | "registration_success" | "password_changed";
-  email:          string;
-  subject:        string;
-  body:           string;
-  userName?:      string;
-  accountNumber?: string;
-  balance?:       number;
-  ip?:            string;
-  location?:      string;
-  resetUrl?:      string;
-  riskLevel?:     string;
+export interface SecurityAlertPayload {
+  type: "welcome" | "password-changed" | "security-alert" | string;
+  email: string;
+  name: string;
+  [key: string]: unknown;
 }
 
-// ─── Constants ─────────────────────────────────────────────────────────────────
-const MAX_CHANNEL_RETRIES  = 3;
-const DELIVERY_TIMEOUT_MS  = 15_000;   // 15s per channel attempt
-
-// ─── Nodemailer transporter ────────────────────────────────────────────────────
 const transporter = nodemailer.createTransport({
-  host:   "smtp.gmail.com",
-  port:   465,
+  host: "smtp.gmail.com",
+  port: 465,
   secure: true,
   auth: {
     user: process.env.MAIL_USER,
@@ -81,278 +39,175 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-// ─── Channel delivery functions ───────────────────────────────────────────────
-async function deliverViaEmail(msg: OTPDeliveryMessage): Promise<boolean> {
-  // Pick the right HTML template based on context
-  let htmlContent: string | undefined;
-
-  if (msg.context === "transaction") {
-    htmlContent = transactionOTPTemplate(
-      msg.otp,
-      msg.userName ?? "User",
-      msg.amount ?? 0,
-      msg.recipientAccount ?? "N/A",
-      "5 minutes"
-    );
-  } else if (msg.context === "registration") {
-    htmlContent = registrationOTPTemplate(msg.otp, msg.userName ?? "User");
-  } else if (msg.context === "contact-verification") {
-    htmlContent = contactVerificationTemplate(
-      msg.otp,
-      msg.userName ?? "User",
-      msg.contactType ?? "email"
-    );
-  } else {
-    // login / admin-login / any other OTP → login template
-    htmlContent = loginOTPTemplate(
-      msg.otp,
-      msg.userName ?? "User",
-      msg.location ?? "Unknown",
-      5,
-      msg.channel ?? "email"
-    );
-  }
-
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), DELIVERY_TIMEOUT_MS);
-  try {
-    await transporter.sendMail({
-      from:    `"secOTP" <${process.env.MAIL_USER}>`,
-      to:      msg.email,
-      subject: msg.subject,
-      html:    htmlContent,
-      text:    msg.body,  // plain-text fallback for clients that don't render HTML
-    });
-    console.log(`[Consumer] ✓ Email delivered → ${msg.email} (otpId: ${msg.otpId})`);
-    return true;
-  } catch (err) {
-    console.error(`[Consumer] ✗ Email failed → ${msg.email}:`, (err as Error).message);
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function deliverViaSMS(msg: OTPDeliveryMessage): Promise<boolean> {
-  if (!msg.phone) {
-    console.warn("[Consumer] SMS channel selected but no phone number available");
-    return false;
-  }
-  const result = await sendSMS(msg.phone, msg.body);
-  if (result.success) {
-    console.log(`[Consumer] ✓ SMS delivered → ${msg.phone} (otpId: ${msg.otpId})`);
-  } else {
-    console.error(`[Consumer] ✗ SMS failed → ${msg.phone}: ${result.error}`);
-  }
-  return result.success;
+async function sendMail(params: {
+  to: string;
+  subject: string;
+  html?: string;
+  text?: string;
+}): Promise<void> {
+  await transporter.sendMail({
+    from: `"secOTP" <${process.env.MAIL_USER}>`,
+    to: params.to,
+    subject: params.subject,
+    ...(params.html ? { html: params.html } : {}),
+    ...(params.text ? { text: params.text } : {}),
+  });
 }
 
-async function deliverViaVoice(msg: OTPDeliveryMessage): Promise<boolean> {
-  if (!msg.phone || !msg.otp) {
-    console.warn("[Consumer] Voice channel selected but no phone/otp available");
-    return false;
-  }
-  const result = await sendVoiceOTP(msg.phone, msg.otp);
-  if (result.success) {
-    console.log(`[Consumer] ✓ Voice delivered → ${msg.phone} (otpId: ${msg.otpId})`);
-  } else {
-    console.error(`[Consumer] ✗ Voice failed → ${msg.phone}: ${result.error}`);
-  }
-  return result.success;
+export async function sendOTPEmail(email: string, otp: string, purpose: string): Promise<void> {
+  await sendMail({
+    to: email,
+    subject: `Your OTP for ${purpose}`,
+    html: loginOTPTemplate(otp, "User", "Unknown", 5, "email"),
+    text: `Your OTP is ${otp}. Valid for 5 minutes. Do not share it.`,
+  });
 }
 
-async function deliverViaChannel(
-  msg: OTPDeliveryMessage,
-  channel: OTPChannel
-): Promise<boolean> {
-  switch (channel) {
-    case "email": return deliverViaEmail(msg);
-    case "sms":   return deliverViaSMS(msg);
-    case "voice": return deliverViaVoice(msg);
-    default:      return false;
-  }
+export async function sendWelcomeEmail(email: string, name: string): Promise<void> {
+  await sendMail({
+    to: email,
+    subject: "Welcome to SecOTP",
+    html: registrationSuccessTemplate(name, email, "N/A", 10000),
+    text: `Welcome to SecOTP, ${name}. Your account is ready.`,
+  });
 }
 
-// ─── Backoff delay ─────────────────────────────────────────────────────────────
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+export async function sendPasswordChangedEmail(email: string, name: string): Promise<void> {
+  await sendMail({
+    to: email,
+    subject: "Your password was changed",
+    html: passwordChangedTemplate(name, "Unknown", "Unknown"),
+    text: `Hello ${name}, your password was changed successfully.`,
+  });
+}
 
-// ─── OTP Message handler ───────────────────────────────────────────────────────
-async function handleOTPMessage(
-  msg: OTPDeliveryMessage,
-  channel: amqp.Channel,
-  rawMsg: amqp.ConsumeMessage
+export async function sendSecurityAlertEmail(
+  email: string,
+  name: string,
+  location?: string,
+  device?: string
 ): Promise<void> {
-  const { channels, currentChannelIndex, retryCount } = msg;
+  await sendMail({
+    to: email,
+    subject: "Security alert",
+    html: securityAlertTemplate(
+      name,
+      location ?? "Unknown",
+      device ?? "Unknown",
+      `${process.env.FRONTEND_URL ?? "http://localhost:5173"}/change-password`,
+      "MEDIUM"
+    ),
+    text: `Security alert for ${name}. Location: ${location ?? "Unknown"}. Device: ${device ?? "Unknown"}.`,
+  });
+}
 
-  if (currentChannelIndex >= channels.length) {
-    console.error(`[Consumer] All channels exhausted for otpId: ${msg.otpId}`);
-    channel.nack(rawMsg, false, false);
+export async function sendGenericAlertEmail(
+  email: string,
+  body: Record<string, unknown>
+): Promise<void> {
+  const subject = typeof body.subject === "string" ? body.subject : "Account alert";
+  const text = typeof body.body === "string" ? body.body : JSON.stringify(body, null, 2);
+
+  await sendMail({
+    to: email,
+    subject,
+    text,
+  });
+}
+
+function resolveChannelOrder(preferred: OTPChannel, recipient: OTPDeliveryPayload["recipient"]): OTPChannel[] {
+  const hasEmail = Boolean(recipient.email);
+  const hasPhone = Boolean(recipient.phoneNumber);
+
+  const order: OTPChannel[] =
+    preferred === "email"
+      ? ["email", "sms", "voice"]
+      : preferred === "voice"
+        ? ["voice", "sms", "email"]
+        : ["sms", "email", "voice"];
+
+  return order.filter((channel) => {
+    if (channel === "email") {
+      return hasEmail;
+    }
+    return hasPhone;
+  });
+}
+
+async function deliverOnChannel(body: OTPDeliveryPayload, channel: OTPChannel): Promise<void> {
+  if (channel === "sms") {
+    await sendSMS(body.recipient.phoneNumber!, body.otp, body.purpose);
     return;
   }
 
-  const currentChannel = channels[currentChannelIndex];
-
-  // Exponential backoff between retries: 2s → 4s → 8s
-  if (retryCount > 0) {
-    await sleep(Math.min(2000 * Math.pow(2, retryCount - 1), 8000));
-  }
-
-  const success = await deliverViaChannel(msg, currentChannel);
-
-  if (success) {
-    channel.ack(rawMsg);
+  if (channel === "email") {
+    await sendOTPEmail(body.recipient.email!, body.otp, body.purpose);
     return;
   }
 
-  // ── Delivery failed ──────────────────────────────────────────────────────
-  const nextRetry = retryCount + 1;
+  await sendVoiceOTP(body.recipient.phoneNumber!, body.otp);
+}
 
-  if (nextRetry < MAX_CHANNEL_RETRIES) {
-    // Retry same channel
-    console.log(
-      `[Consumer] Retrying ${currentChannel} (attempt ${nextRetry + 1}/${MAX_CHANNEL_RETRIES}) for otpId: ${msg.otpId}`
-    );
-    const updatedMsg: OTPDeliveryMessage = { ...msg, retryCount: nextRetry };
-    channel.ack(rawMsg);
-    await channel.sendToQueue(
-      "send-otp",
-      Buffer.from(JSON.stringify(updatedMsg)),
-      { persistent: true }
-    );
-  } else {
-    // Move to next channel
-    const nextChannelIndex = currentChannelIndex + 1;
+export async function handleOTPDelivery(body: OTPDeliveryPayload): Promise<void> {
+  const channels = resolveChannelOrder(body.channel, body.recipient);
 
-    if (nextChannelIndex < channels.length) {
-      const nextChannel = channels[nextChannelIndex];
-      console.log(
-        `[Consumer] Falling back from ${currentChannel} → ${nextChannel} for otpId: ${msg.otpId}`
-      );
-      const updatedMsg: OTPDeliveryMessage = {
-        ...msg,
-        currentChannelIndex: nextChannelIndex,
-        retryCount: 0,
-      };
-      channel.ack(rawMsg);
-      await channel.sendToQueue(
-        "send-otp",
-        Buffer.from(JSON.stringify(updatedMsg)),
-        { persistent: true }
-      );
-    } else {
-      // All channels failed
-      console.error(`[Consumer] ✗✗ All channels exhausted for otpId: ${msg.otpId}`);
-      channel.nack(rawMsg, false, false);
+  for (const channel of channels) {
+    let success = false;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await deliverOnChannel(body, channel);
+        success = true;
+        break;
+      } catch {
+        if (attempt < 3) {
+          await sleep(2000 * Math.pow(2, attempt - 1));
+        }
+      }
+    }
+
+    if (success) {
+      return;
     }
   }
+
+  throw new Error("All delivery channels exhausted");
 }
 
-// ─── Security Alert handler ────────────────────────────────────────────────────
-async function handleSecurityAlert(
-  msg: SecurityAlertMessage,
-  channel: amqp.Channel,
-  rawMsg: amqp.ConsumeMessage
-): Promise<void> {
-  let htmlContent: string | undefined;
-
-  if (msg.type === "registration_success") {
-    htmlContent = registrationSuccessTemplate(
-      msg.userName ?? "User",
-      msg.email,
-      msg.accountNumber ?? "N/A",
-      msg.balance ?? 10000
-    );
-  } else if (msg.type === "security_alert") {
-    htmlContent = securityAlertTemplate(
-      msg.userName ?? "User",
-      msg.location ?? "Unknown",
-      msg.ip ?? "Unknown",
-      msg.resetUrl ?? "",
-      msg.riskLevel ?? "MEDIUM"
-    );
-  } else if (msg.type === "password_changed") {
-    htmlContent = passwordChangedTemplate(
-      msg.userName ?? "User",
-      msg.ip ?? "Unknown",
-      msg.location ?? "Unknown"
-    );
-  }
-
-  try {
-    await transporter.sendMail({
-      from:    `"secOTP Security" <${process.env.MAIL_USER}>`,
-      to:      msg.email,
-      subject: msg.subject,
-      ...(htmlContent ? { html: htmlContent } : { text: msg.body }),
-    });
-    console.log(`[Consumer] ✓ Security/welcome email sent → ${msg.email} (type: ${msg.type})`);
-    channel.ack(rawMsg);
-  } catch (err) {
-    console.error("[Consumer] ✗ Security alert failed:", (err as Error).message);
-    // Nack with requeue=false — alerts are best-effort, don't retry indefinitely
-    channel.nack(rawMsg, false, false);
-  }
-}
-
-// ─── Connect + start consuming ─────────────────────────────────────────────────
-export async function startSendConsumer(): Promise<void> {
-  let connection: amqp.ChannelModel;
-
-  try {
-    connection = await amqp.connect({
-      protocol: "amqp",
-      hostname: process.env.RabbitMQ_HOSTNAME,
-      port:     5672,
-      username: process.env.RabbitMQ_USERNAME,
-      password: process.env.RabbitMQ_PASSWORD,
-    });
-
-    connection.on("error", (err) => {
-      console.error("[Consumer] RabbitMQ connection error:", err.message);
-    });
-
-    connection.on("close", () => {
-      console.warn("[Consumer] Connection closed — reconnecting in 5s...");
-      setTimeout(startSendConsumer, 5000);
-    });
-
-    const ch = await connection.createChannel();
-
-    // Declare both queues (idempotent)
-    await ch.assertQueue("send-otp",            { durable: true });
-    await ch.assertQueue("send-security-alert", { durable: true });
-
-    // Process one message at a time per queue to avoid overwhelming providers
-    ch.prefetch(1);
-
-    // ── OTP queue consumer ─────────────────────────────────────────────────
-    ch.consume("send-otp", async (rawMsg) => {
-      if (!rawMsg) return;
-      try {
-        const payload = JSON.parse(rawMsg.content.toString()) as OTPDeliveryMessage;
-        await handleOTPMessage(payload, ch, rawMsg);
-      } catch (err) {
-        console.error("[Consumer] Failed to parse OTP message:", (err as Error).message);
-        ch.nack(rawMsg, false, false);
-      }
-    });
-
-    // ── Security alert queue consumer ──────────────────────────────────────
-    ch.consume("send-security-alert", async (rawMsg) => {
-      if (!rawMsg) return;
-      try {
-        const payload = JSON.parse(rawMsg.content.toString()) as SecurityAlertMessage;
-        await handleSecurityAlert(payload, ch, rawMsg);
-      } catch (err) {
-        console.error("[Consumer] Failed to parse alert message:", (err as Error).message);
-        ch.nack(rawMsg!, false, false);
-      }
-    });
-
-    console.log("[Consumer] Listening on queues: send-otp, send-security-alert");
-  } catch (err) {
-    console.error("[Consumer] Failed to start:", (err as Error).message);
-    console.log("[Consumer] Retrying in 5s...");
-    setTimeout(startSendConsumer, 5000);
+export async function handleSecurityAlert(body: SecurityAlertPayload): Promise<void> {
+  switch (body.type) {
+    case "welcome":
+      await sendWelcomeEmail(body.email, body.name);
+      return;
+    case "registration_success":
+      await sendMail({
+        to: body.email,
+        subject: "🎉 Your SecOTP Account is Ready!",
+        html: registrationSuccessTemplate(
+          body.name,
+          body.email,
+          typeof body.accountNumber === "string" ? body.accountNumber : "N/A",
+          typeof body.balance === "number" ? body.balance : 10000
+        ),
+        text: `Welcome ${body.name}! Your account ${String(body.accountNumber)} has been created with opening balance ₹${String(body.balance)}.`,
+      });
+      return;
+    case "password-changed":
+      await sendPasswordChangedEmail(body.email, body.name);
+      return;
+    case "security-alert":
+      await sendSecurityAlertEmail(
+        body.email,
+        body.name,
+        typeof body.location === "string" ? body.location : undefined,
+        typeof body.device === "string" ? body.device : undefined
+      );
+      return;
+    default:
+      await sendGenericAlertEmail(body.email, body);
   }
 }

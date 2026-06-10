@@ -14,18 +14,25 @@ export const OTPVerification = () => {
   const navigate  = useNavigate();
   const location  = useLocation();
 
-  // ── Resolve otpId — from navigation state OR localStorage (refresh safety) ─
-  const otpId = location.state?.otpId ?? localStorage.getItem("otpId") ?? "";
-  const email = location.state?.email ?? localStorage.getItem("otpEmail") ?? "";
+  // ── Resolve challengeToken — from navigation state OR localStorage (refresh safety) ─
+  const challengeToken  = location.state?.challengeToken ?? localStorage.getItem("challengeToken") ?? "";
+  const email           = location.state?.email          ?? localStorage.getItem("otpEmail") ?? "";
+  const phoneNumber     = location.state?.phoneNumber    ?? localStorage.getItem("otpPhone") ?? "";
 
-  const geoRisk          = location.state?.geoRisk         ?? null;
-  const deliveryChannel  = location.state?.deliveryChannel ?? "email";
+  const geoRisk           = location.state?.geoRisk          ?? null;
+  const deliveryChannel   = location.state?.deliveryChannel  ?? "email";
+  const expiresIn         = location.state?.expiresIn        ?? 300;
   const smsFailedFallback = location.state?.smsFailedFallback ?? false;
-  const isAdminLogin   = location.state?.isAdminLogin
+  const isAdminLogin      = location.state?.isAdminLogin
     ?? sessionStorage.getItem("isAdminLogin") === "true";
 
-  // ── OTP expiry countdown (default 5 min) ────────────────────────────────
-  const { timeLeft, start: startCountdown } = useCountdown(300);
+  // recipient shown to user — phone when SMS, email otherwise
+  const recipientDisplay = deliveryChannel === "sms" && phoneNumber
+    ? phoneNumber
+    : email;
+
+  // ── OTP expiry countdown — uses actual TTL from backend ─────────────────
+  const { timeLeft, start: startCountdown } = useCountdown(expiresIn);
 
   // ── Resend cooldown (60s) ────────────────────────────────────────────────
   const { timeLeft: resendLeft, start: startResend } = useCountdown(0);
@@ -37,11 +44,11 @@ export const OTPVerification = () => {
   const [success,     setSuccess]     = useState("");
 
   useEffect(() => {
-    if (!otpId) {
-      // No otpId at all — redirect back to sign-in
+    if (!challengeToken) {
+      // No challengeToken at all — redirect back to sign-in
       navigate("/", { replace: true });
     }
-  }, [otpId, navigate]);
+  }, [challengeToken, navigate]);
 
   // ── Verify ───────────────────────────────────────────────────────────────
   const handleVerify = async (e) => {
@@ -59,13 +66,14 @@ export const OTPVerification = () => {
 
     setLoading(true);
     try {
-      const response = await authAPI.verifyOTP({ otpId, otp: otp.trim(), isAdminLogin });
+      const response = await authAPI.verifyOTP({ challengeToken, otp: otp.trim(), isAdminLogin });
 
       authHelpers.setToken(response.token);
       authHelpers.setUser(response.user);
 
-      // Clean up persisted OTP data
-      localStorage.removeItem("otpId");
+      // Clean up persisted data
+      localStorage.removeItem("challengeToken");
+      localStorage.removeItem("otpPhone");
       localStorage.removeItem("otpEmail");
       sessionStorage.removeItem("isAdminLogin");
 
@@ -122,10 +130,10 @@ export const OTPVerification = () => {
           <span className="font-medium text-blue-600">
             {channelLabel(deliveryChannel)}
           </span>
-          {email && (
+          {recipientDisplay && (
             <>
               {" "}to{" "}
-              <span className="font-medium">{email}</span>
+              <span className="font-medium">{recipientDisplay}</span>
             </>
           )}
         </p>

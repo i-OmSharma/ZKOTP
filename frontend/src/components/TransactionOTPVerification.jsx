@@ -7,7 +7,7 @@ export const TransactionOTPVerification = () => {
   const navigate  = useNavigate();
   const location  = useLocation();
 
-  const otpId         = location.state?.otpId         ?? "";
+  const challengeToken = location.state?.challengeToken ?? "";
   const transactionId = location.state?.transactionId  ?? "";
   const expirySeconds = location.state?.expirySeconds  ?? 300;
   const deliveryChannel = location.state?.deliveryChannel ?? "email";
@@ -19,10 +19,10 @@ export const TransactionOTPVerification = () => {
   const [error,   setError]   = useState("");
 
   useEffect(() => {
-    if (!authHelpers.isAuthenticated() || !otpId || !transactionId) {
+    if (!authHelpers.isAuthenticated() || !challengeToken || !transactionId) {
       navigate("/", { replace: true });
     }
-  }, [otpId, transactionId, navigate]);
+  }, [challengeToken, transactionId, navigate]);
 
   const handleVerify = async (e) => {
     e.preventDefault();
@@ -39,7 +39,7 @@ export const TransactionOTPVerification = () => {
 
     setLoading(true);
     try {
-      await transactionAPI.verifyTransaction(otpId, otp.trim(), transactionId);
+      await transactionAPI.verifyTransaction(challengeToken, otp.trim(), transactionId);
       navigate("/home", { replace: true });
     } catch (err) {
       setError(err.message || "Verification failed. Please try again.");

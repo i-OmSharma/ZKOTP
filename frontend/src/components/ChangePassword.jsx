@@ -28,7 +28,7 @@ export function ChangePassword() {
 
   // ── Step 2 state ──────────────────────────────────────────────────────────
   const [step,            setStep]            = useState(1);
-  const [otpId,           setOtpId]           = useState("");
+  const [challengeToken,  setChallengeToken]  = useState("");
   const [deliveryChannel, setDeliveryChannel] = useState("email");
   const [otp,             setOtp]             = useState("");
   const [newPassword,     setNewPassword]     = useState("");
@@ -58,7 +58,7 @@ export function ChangePassword() {
         oldPassword,
       });
 
-      setOtpId(res.otpId);
+      setChallengeToken(res.challengeToken);
       setDeliveryChannel(res.deliveryChannel ?? "email");
       startCountdown(300);
       setStep(2);
@@ -94,7 +94,7 @@ export function ChangePassword() {
     setStep2Loading(true);
     try {
       await authAPI.verifyChangePassword({
-        otpId,
+        challengeToken,
         otp: otp.trim(),
         newPassword,
         confirmPassword,

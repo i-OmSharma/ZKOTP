@@ -33,8 +33,10 @@ export const SignIn = () => {
         preferredChannel,
       });
 
-      localStorage.setItem("otpId",    response.otpId);
-      localStorage.setItem("otpEmail", email.trim());
+      const fullPhone = selectedPrefix + phoneNumber.trim();
+      localStorage.setItem("challengeToken", response.challengeToken);
+      localStorage.setItem("otpEmail",  email.trim());
+      localStorage.setItem("otpPhone",  fullPhone);
 
       const actualChannel = response.deliveryChannel ?? preferredChannel;
       const smsFailedFallback =
@@ -42,9 +44,11 @@ export const SignIn = () => {
 
       navigate("/verify-otp", {
         state: {
-          otpId:           response.otpId,
+          challengeToken:  response.challengeToken,
           email:           email.trim(),
+          phoneNumber:     fullPhone,
           deliveryChannel: actualChannel,
+          expiresIn:       response.expiresIn ?? 300,
           geoRisk:         response.geoRisk ?? null,
           smsFailedFallback,
         },

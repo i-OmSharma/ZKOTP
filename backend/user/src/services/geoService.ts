@@ -1,29 +1,6 @@
-/**
- * geoService.ts
- *
- * Geo-location risk assessment.
- *
- * Storage strategy:
- * - DB (MongoDB): lastLoginLocation — survives Redis eviction/restart
- * - Redis: cache of geo lookup result (15 min TTL) to avoid hammering ip-api.com
- *
- * IP strategy:
- *   Private/loopback IP (::1, 127.0.0.1, 192.168.x, 10.x, 172.16-31.x)
- *     → call ip-api.com with no IP param so it resolves the server's own
- *       public IP — gives real location in local dev
- *   Real user IP → pass IP to ip-api.com as normal
- *
- * Risk levels:
- *   HIGH   → different country
- *   MEDIUM → same country, different region/state
- *   LOW    → same country+region, city/distance differs (>500km)
- *   NONE   → same region
- */
-
-import { redisClient } from "../index.js";
+import { redis } from "../config/upstashRedis.js";
 import { User, type ILoginLocation } from "../model/User.js";
 
-// ─── Types ─────────────────────────────────────────────────────────────────────
 export type RiskLevel = "HIGH" | "MEDIUM" | "LOW" | "NONE";
 
 export interface GeoLocation {
@@ -40,13 +17,12 @@ export interface GeoLocation {
 
 export interface GeoRiskResult {
   riskLevel: RiskLevel;
-  isRisky: boolean;   // true when MEDIUM or higher
+  isRisky: boolean;
   riskReason: string | null;
   currentLocation: GeoLocation | null;
   previousLocation: ILoginLocation | null;
 }
 
-// ─── Private IP detection ──────────────────────────────────────────────────────
 function isPrivateIP(ip: string): boolean {
   return (
     ip === "127.0.0.1" ||
@@ -57,23 +33,17 @@ function isPrivateIP(ip: string): boolean {
   );
 }
 
-// ─── IP Geo lookup (ip-api.com, free tier, no key) ────────────────────────────
 async function fetchGeoLocation(ip: string): Promise<GeoLocation | null> {
   const isPrivate = isPrivateIP(ip);
-
-  // Private/localhost IP → call without IP param so ip-api.com sees the
-  // server's own public IP and returns the server's real location.
-  // Real user IP → call with IP param as normal.
   const url = isPrivate
     ? "http://ip-api.com/json/?fields=status,country,countryCode,region,regionName,city,lat,lon,isp,query"
     : `http://ip-api.com/json/${ip}?fields=status,country,countryCode,region,regionName,city,lat,lon,isp,query`;
 
-  // Use "self" as cache key for local dev so all loopback hits share one slot
   const cacheKey = `geo:cache:${isPrivate ? "self" : ip}`;
   try {
-    const cached = await redisClient.get(cacheKey);
+    const cached = await redis.get<string>(cacheKey);
     if (cached) return JSON.parse(cached) as GeoLocation;
-  } catch { /* cache miss — continue to live lookup */ }
+  } catch { /* cache miss */ }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
@@ -81,14 +51,13 @@ async function fetchGeoLocation(ip: string): Promise<GeoLocation | null> {
   try {
     const res = await fetch(url, { signal: controller.signal });
     clearTimeout(timer);
-
     if (!res.ok) return null;
 
     const data = await res.json() as Record<string, unknown>;
     if (data.status !== "success") return null;
 
     const geo: GeoLocation = {
-      ip:          String(data.query  ?? ip),
+      ip:          String(data.query      ?? ip),
       country:     String(data.country     ?? "Unknown"),
       countryCode: String(data.countryCode ?? "??"),
       region:      String(data.region      ?? "Unknown"),
@@ -99,28 +68,22 @@ async function fetchGeoLocation(ip: string): Promise<GeoLocation | null> {
       isp:         String(data.isp ?? "Unknown"),
     };
 
-    // Cache for 15 minutes
     try {
-      await redisClient.set(cacheKey, JSON.stringify(geo), { EX: 900 });
+      await redis.set(cacheKey, JSON.stringify(geo), { ex: 900 });
     } catch { /* non-critical */ }
 
     console.log(`[GeoService] Detected: ${geo.city}, ${geo.regionName}, ${geo.country} (IP: ${geo.ip})`);
-
     return geo;
-  } catch (err: any) {
+  } catch (err: unknown) {
     clearTimeout(timer);
-    if (err.name !== "AbortError") {
+    if (err instanceof Error && err.name !== "AbortError") {
       console.error("[GeoService] Fetch error:", err.message);
     }
     return null;
   }
 }
 
-// ─── Haversine distance ────────────────────────────────────────────────────────
-function haversineKm(
-  lat1: number, lon1: number,
-  lat2: number, lon2: number
-): number {
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
@@ -132,25 +95,18 @@ function haversineKm(
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-// ─── Main: assess geo risk ─────────────────────────────────────────────────────
-export async function assessGeoRisk(
-  userId: string,
-  currentIp: string
-): Promise<GeoRiskResult> {
+export async function assessGeoRisk(userId: string, currentIp: string): Promise<GeoRiskResult> {
   const currentLocation = await fetchGeoLocation(currentIp);
-
-  // Fetch stored location from DB (always reliable, no TTL)
   const userDoc = await User.findById(userId).select("lastLoginLocation").lean();
   const previousLocation = userDoc?.lastLoginLocation ?? null;
 
-  // ── Determine risk ──────────────────────────────────────────────────────────
   let riskLevel: RiskLevel = "NONE";
   let riskReason: string | null = null;
 
   const skipRisk =
     !currentLocation ||
     !previousLocation ||
-    previousLocation.countryCode === "??";  // first login — no baseline yet
+    previousLocation.countryCode === "??";
 
   if (!skipRisk && currentLocation && previousLocation) {
     if (currentLocation.countryCode !== previousLocation.countryCode) {
@@ -174,7 +130,6 @@ export async function assessGeoRisk(
     }
   }
 
-  // ── Persist current location to DB (always update) ─────────────────────────
   if (currentLocation) {
     const locationUpdate: ILoginLocation = {
       country:     currentLocation.country,
@@ -187,7 +142,6 @@ export async function assessGeoRisk(
       ip:          currentLocation.ip,
       updatedAt:   new Date(),
     };
-    // Fire and forget — don't block auth flow
     User.findByIdAndUpdate(userId, { lastLoginLocation: locationUpdate }).catch(
       (e) => console.error("[GeoService] Failed to update location in DB:", e)
     );

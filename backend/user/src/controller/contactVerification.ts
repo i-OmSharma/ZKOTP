@@ -1,19 +1,17 @@
-/**
- * contactVerification.ts
- *
- * In-app contact verification for authenticated users.
- *   POST /verify-contact/initiate  → send OTP to email or phone
- *   POST /verify-contact/confirm   → verify OTP, mark contact as verified
- */
-
 import TryCatch from "../config/TryCatch.js";
 import { User } from "../model/User.js";
 import type { AuthenticatedRequest } from "../middleware/isAuth.js";
 import type { Response } from "express";
-import { createOTP, verifyOTP } from "../services/otpService.js";
+import {
+  generateOTP,
+  createChallenge,
+  verifyChallenge,
+  isJtiUsed,
+  markJtiUsed,
+} from "../services/otpService.js";
 import { publishOTPDelivery, type OTPChannel } from "../services/deliveryService.js";
 
-const CONTACT_OTP_TTL = 300; // 5 minutes
+const CONTACT_OTP_TTL = 300;
 
 // ─── Initiate Contact Verification ────────────────────────────────────────────
 export const initiateContactVerification = TryCatch(
@@ -29,47 +27,30 @@ export const initiateContactVerification = TryCatch(
       return res.status(400).json({ message: "No phone number on your account" });
     }
 
-    const channels: OTPChannel[] = type === "email" ? ["email"] : ["sms"];
+    const channel: OTPChannel = type === "email" ? "email" : "sms";
 
-    const { otpId, plainOtp } = await createOTP(
-      user._id.toString(),
-      user.email,
-      channels,
-      "contact-verification",
-      CONTACT_OTP_TTL
-    );
-
-    const subject =
-      type === "email"
-        ? "Verify your email address — SecOTP"
-        : "Verify your phone number — SecOTP";
-    const body =
-      type === "email"
-        ? `Your OTP to verify your email address is ${plainOtp}. Valid for 5 minutes. Do not share.`
-        : `Your OTP to verify your phone number is ${plainOtp}. Valid for 5 minutes. Do not share.`;
-
-    const published = await publishOTPDelivery({
-      otpId,
-      email:       user.email,
-      phone:       type === "phone" ? (user.phoneNumber ?? undefined) : undefined,
-      otp:         plainOtp,
-      subject,
-      body,
-      channels,
-      currentChannelIndex: 0,
-      retryCount:  0,
-      userName:    user.name,
-      context:     "contact-verification",
-      contactType: type as "email" | "phone",
+    const otp = generateOTP();
+    const challengeToken = await createChallenge({
+      userId:     user._id.toString(),
+      purpose:    "contact-verify",
+      otp,
+      channel,
+      ttlSeconds: CONTACT_OTP_TTL,
     });
 
-    if (!published) {
-      return res.status(500).json({ message: "Failed to send OTP. Please try again." });
-    }
+    await publishOTPDelivery({
+      otp,
+      channel,
+      recipient: {
+        email:       type === "email" ? user.email : undefined,
+        phoneNumber: type === "phone" ? (user.phoneNumber ?? undefined) : undefined,
+      },
+      purpose: "contact-verify",
+    });
 
     return res.status(200).json({
-      otpId,
-      deliveryChannel: channels[0],
+      challengeToken,
+      deliveryChannel: channel,
       message: `OTP sent to your ${type}`,
     });
   }
@@ -78,26 +59,31 @@ export const initiateContactVerification = TryCatch(
 // ─── Confirm Contact Verification ─────────────────────────────────────────────
 export const confirmContactVerification = TryCatch(
   async (req: AuthenticatedRequest, res: Response) => {
-    const { otpId, otp, type } = req.body;
+    const { challengeToken, otp, type } = req.body;
 
-    if (!otpId || !otp || !type) {
-      return res.status(400).json({ message: "otpId, otp, and type are required" });
+    if (!challengeToken || !otp || !type) {
+      return res.status(400).json({ message: "challengeToken, otp, and type are required" });
     }
     if (!["email", "phone"].includes(type)) {
       return res.status(400).json({ message: "type must be 'email' or 'phone'" });
     }
 
-    const result = await verifyOTP(otpId, otp);
+    const result = await verifyChallenge({
+      token:           challengeToken,
+      submittedOtp:    otp,
+      expectedPurpose: "contact-verify",
+    });
 
-    if (!result.ok) {
-      const messages: Record<string, string> = {
-        not_found:    "OTP not found or expired. Please request a new one.",
-        expired:      "OTP has expired. Please request a new one.",
-        max_attempts: "Too many failed attempts. Please request a new OTP.",
-        wrong_otp:    "Incorrect OTP. Please try again.",
-      };
-      return res.status(400).json({ message: messages[result.reason] ?? "Verification failed." });
+    if (!result.valid) {
+      return res.status(401).json({ message: "Invalid or expired OTP" });
     }
+
+    const alreadyUsed = await isJtiUsed(result.jti!);
+    if (alreadyUsed) {
+      return res.status(401).json({ message: "Token already used" });
+    }
+
+    await markJtiUsed(result.jti!, result.exp!);
 
     const user = await User.findById(req.user._id);
     if (!user) {

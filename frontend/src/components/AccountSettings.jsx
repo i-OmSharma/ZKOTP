@@ -186,11 +186,11 @@ function PersonalInfoCard({ user, onProfileUpdated }) {
 function ChangeEmailCard() {
   const navigate = useNavigate();
 
-  const [step,     setStep]     = useState(1);
-  const [newEmail, setNewEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [otpId,    setOtpId]    = useState("");
-  const [channel,  setChannel]  = useState("email");
+  const [step,           setStep]           = useState(1);
+  const [newEmail,       setNewEmail]       = useState("");
+  const [password,       setPassword]       = useState("");
+  const [challengeToken, setChallengeToken] = useState("");
+  const [channel,        setChannel]        = useState("email");
   const [otp,      setOtp]      = useState("");
   const [loading,  setLoading]  = useState(false);
   const [error,    setError]    = useState("");
@@ -206,7 +206,7 @@ function ChangeEmailCard() {
     setLoading(true);
     try {
       const res = await userAPI.initiateEmailChange({ newEmail: newEmail.trim(), password });
-      setOtpId(res.otpId);
+      setChallengeToken(res.challengeToken);
       setChannel(res.deliveryChannel ?? "email");
       startCountdown(300);
       setStep(2);
@@ -224,7 +224,7 @@ function ChangeEmailCard() {
     if (isExpired) { setError("OTP expired. Go back and request a new one."); return; }
     setLoading(true);
     try {
-      await userAPI.verifyEmailChange({ otpId, otp });
+      await userAPI.verifyEmailChange({ challengeToken, otp });
       setSuccess("Email updated. Logging you out…");
       setTimeout(() => { authHelpers.logout(); navigate("/"); }, 3000);
     } catch (err) {
@@ -285,12 +285,12 @@ function ChangeEmailCard() {
 // CARD 3 — Change Phone Number
 // ══════════════════════════════════════════════════════════════════════════════
 function ChangePhoneCard({ onProfileUpdated }) {
-  const [step,     setStep]     = useState(1);
-  const [prefix,   setPrefix]   = useState("+91");
-  const [newPhone, setNewPhone] = useState("");
-  const [password, setPassword] = useState("");
-  const [otpId,    setOtpId]    = useState("");
-  const [channel,  setChannel]  = useState("sms");
+  const [step,           setStep]           = useState(1);
+  const [prefix,         setPrefix]         = useState("+91");
+  const [newPhone,       setNewPhone]       = useState("");
+  const [password,       setPassword]       = useState("");
+  const [challengeToken, setChallengeToken] = useState("");
+  const [channel,        setChannel]        = useState("sms");
   const [otp,      setOtp]      = useState("");
   const [loading,  setLoading]  = useState(false);
   const [error,    setError]    = useState("");
@@ -309,7 +309,7 @@ function ChangePhoneCard({ onProfileUpdated }) {
         newPhone: prefix + newPhone.trim(),
         password,
       });
-      setOtpId(res.otpId);
+      setChallengeToken(res.challengeToken);
       setChannel(res.deliveryChannel ?? "sms");
       startCountdown(300);
       setStep(2);
@@ -327,7 +327,7 @@ function ChangePhoneCard({ onProfileUpdated }) {
     if (isExpired) { setError("OTP expired. Go back and request a new one."); return; }
     setLoading(true);
     try {
-      const res = await userAPI.verifyPhoneChange({ otpId, otp });
+      const res = await userAPI.verifyPhoneChange({ challengeToken, otp });
       setSuccess("Phone number updated successfully.");
       // Refresh profile so VerifyContactOverlay updates
       try {
@@ -409,7 +409,7 @@ function ChangePasswordCard() {
   const [oldPassword,     setOldPassword]     = useState("");
   const [newPassword,     setNewPassword]     = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [otpId,           setOtpId]           = useState("");
+  const [challengeToken,  setChallengeToken]  = useState("");
   const [channel,         setChannel]         = useState("sms");
   const [otp,             setOtp]             = useState("");
   const [loading,         setLoading]         = useState(false);
@@ -434,7 +434,7 @@ function ChangePasswordCard() {
     setLoading(true);
     try {
       const res = await userAPI.initiatePasswordChangeSetting({ oldPassword });
-      setOtpId(res.otpId);
+      setChallengeToken(res.challengeToken);
       setChannel(res.deliveryChannel ?? "sms");
       startCountdown(300);
       setStep(2);
@@ -452,7 +452,7 @@ function ChangePasswordCard() {
     if (isExpired) { setError("OTP expired. Go back and request a new one."); return; }
     setLoading(true);
     try {
-      await userAPI.verifyPasswordChangeSetting({ otpId, otp, newPassword, confirmPassword });
+      await userAPI.verifyPasswordChangeSetting({ challengeToken, otp, newPassword, confirmPassword });
       setSuccess("Password changed. Logging you out…");
       setTimeout(() => { authHelpers.logout(); navigate("/"); }, 3000);
     } catch (err) {

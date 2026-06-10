@@ -1,16 +1,19 @@
 import TryCatch from "../config/TryCatch.js";
 import { User } from "../model/User.js";
 import {
-  createOTP,
-  verifyOTP,
+  generateOTP,
+  createChallenge,
+  verifyChallenge,
+  isJtiUsed,
+  markJtiUsed,
   isOnResendCooldown,
   setResendCooldown,
 } from "../services/otpService.js";
 import {
   resolveChannels,
   publishOTPDelivery,
+  publishSecurityAlert,
 } from "../services/deliveryService.js";
-import { publishToQueue } from "../config/rabbitmq.js";
 import { extractClientIP } from "../services/securityService.js";
 import type { Request, Response } from "express";
 
@@ -19,32 +22,20 @@ export const initiateChangePassword = TryCatch(
     const { phoneNumber, oldPassword } = req.body;
 
     if (!phoneNumber || !oldPassword) {
-      return res.status(400).json({
-        message: "Phone number and old password are required",
-      });
+      return res.status(400).json({ message: "Phone number and old password are required" });
     }
 
-    const user = await User.findOne({
-      phoneNumber: phoneNumber.trim(),
-    });
-
+    const user = await User.findOne({ phoneNumber: phoneNumber.trim() });
     if (!user) {
-      return res.status(404).json({
-        message: "No account found with this phone number",
-      });
+      return res.status(404).json({ message: "No account found with this phone number" });
     }
 
     const isValid = await user.comparePassword(oldPassword);
     if (!isValid) {
-      return res.status(401).json({
-        message: "Old password is incorrect",
-      });
+      return res.status(401).json({ message: "Old password is incorrect" });
     }
 
-    const cooldown = await isOnResendCooldown(
-      user._id.toString(),
-      "change-password"
-    );
+    const cooldown = await isOnResendCooldown(user._id.toString(), "password-change");
     if (cooldown.blocked) {
       return res.status(429).json({
         message: `Please wait ${cooldown.ttlSeconds}s before trying again`,
@@ -53,82 +44,70 @@ export const initiateChangePassword = TryCatch(
     }
 
     const channels = resolveChannels(user.phoneNumber ?? undefined, false);
-    const { otpId, plainOtp } = await createOTP(
-      user._id.toString(),
-      user.email,
-      channels,
-      "login",
-      300
-    );
+    const channel  = channels[0];
+    const ttlSeconds = 300;
 
-    await setResendCooldown(user._id.toString(), "change-password");
-
-    const published = await publishOTPDelivery({
-      otpId,
-      email: user.email,
-      phone: user.phoneNumber ?? undefined,
-      otp: plainOtp,
-      subject: "Password Change OTP — SecOTP",
-      body: `Your OTP to change password is ${plainOtp}. Valid for 5 minutes. Do not share.`,
-      channels,
-      currentChannelIndex: 0,
-      retryCount: 0,
-      userName: user.name,
-      context: "login",
+    const otp = generateOTP();
+    const challengeToken = await createChallenge({
+      userId:  user._id.toString(),
+      purpose: "password-change",
+      otp,
+      channel,
+      ttlSeconds,
     });
 
-    if (!published) {
-      return res.status(500).json({
-        message: "Failed to send OTP. Please try again.",
-      });
-    }
+    await setResendCooldown(user._id.toString(), "password-change");
+
+    await publishOTPDelivery({
+      otp,
+      channel,
+      recipient: { email: user.email, phoneNumber: user.phoneNumber ?? undefined },
+      purpose:   "password-change",
+    });
 
     return res.status(200).json({
-      message: "OTP sent to your registered contact",
-      otpId,
-      deliveryChannel: channels[0],
+      message:         "OTP sent to your registered contact",
+      challengeToken,
+      deliveryChannel: channel,
     });
   }
 );
 
 export const verifyChangePassword = TryCatch(
   async (req: Request, res: Response) => {
-    const { otpId, otp, newPassword, confirmPassword } = req.body;
+    const { challengeToken, otp, newPassword, confirmPassword } = req.body;
     const clientIP = extractClientIP(req as any);
 
-    if (!otpId || !otp || !newPassword || !confirmPassword) {
-      return res.status(400).json({
-        message: "All fields are required",
-      });
+    if (!challengeToken || !otp || !newPassword || !confirmPassword) {
+      return res.status(400).json({ message: "All fields are required" });
     }
 
     if (newPassword !== confirmPassword) {
-      return res.status(400).json({
-        message: "Passwords do not match",
-      });
+      return res.status(400).json({ message: "Passwords do not match" });
     }
 
     if (newPassword.length < 8) {
-      return res.status(400).json({
-        message: "Password must be at least 8 characters",
-      });
+      return res.status(400).json({ message: "Password must be at least 8 characters" });
     }
 
-    const result = await verifyOTP(otpId, otp);
+    const result = await verifyChallenge({
+      token:           challengeToken,
+      submittedOtp:    otp,
+      expectedPurpose: "password-change",
+    });
 
-    if (!result.ok) {
-      const messages: Record<string, string> = {
-        not_found:    "OTP not found or expired. Please request a new one.",
-        expired:      "OTP has expired. Please request a new one.",
-        max_attempts: "Too many failed attempts. Please request a new OTP.",
-        wrong_otp:    "Incorrect OTP. Please try again.",
-      };
-      return res.status(400).json({
-        message: messages[result.reason] ?? "Verification failed",
-      });
+    if (!result.valid) {
+      return res.status(401).json({ message: "Invalid or expired OTP" });
     }
 
-    const user = await User.findById(result.record.userId);
+    const alreadyUsed = await isJtiUsed(result.jti!);
+    if (alreadyUsed) {
+      return res.status(401).json({ message: "Token already used" });
+    }
+
+    await markJtiUsed(result.jti!, result.exp!);
+
+    const user = await User.findById(result.userId);
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
@@ -136,13 +115,11 @@ export const verifyChangePassword = TryCatch(
     user.password = newPassword;
     await user.save();
 
-    await publishToQueue("send-security-alert", {
-      type: "password_changed",
-      email: user.email,
-      subject: "🔑 Your SecOTP Password Was Changed",
-      body: `Hello ${user.name}, your password was changed successfully.`,
-      userName: user.name,
-      ip: clientIP,
+    publishSecurityAlert({
+      type:     "password_changed",
+      email:    user.email,
+      name:     user.name,
+      ip:       clientIP,
       location: user.lastLoginLocation
         ? `${user.lastLoginLocation.city}, ${user.lastLoginLocation.country}`
         : "Unknown",

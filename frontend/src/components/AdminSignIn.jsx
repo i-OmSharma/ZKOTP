@@ -22,17 +22,18 @@ export const AdminSignIn = () => {
         isAdminLogin: true,
       });
 
-      // Persist otpId for page-refresh safety
-      localStorage.setItem("otpId",    res.otpId);
+      // Persist challengeToken for page-refresh safety
+      localStorage.setItem("challengeToken", res.challengeToken);
       localStorage.setItem("otpEmail", email.trim());
       sessionStorage.setItem("isAdminLogin", "true");
 
       navigate("/verify-otp", {
         state: {
-          otpId:           res.otpId,
+          challengeToken:  res.challengeToken,
           email:           email.trim(),
           isAdminLogin:    true,
           deliveryChannel: res.deliveryChannel ?? "email",
+          expiresIn:       res.expiresIn ?? 300,
           geoRisk:         res.geoRisk ?? null,
           message:         res.message,
         },
