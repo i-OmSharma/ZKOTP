@@ -41,7 +41,7 @@ export default function AdminDashboard() {
     const fetchAnalytics = async () => {
       try {
         const res = await fetch(
-          "http://localhost:5000/api/admin/analytics",
+          `${import.meta.env.VITE_API_BASE_URL?.replace("/api/v1", "") || "http://localhost:5000"}/api/admin/analytics`,
           {
             headers: {
               Authorization: `Bearer ${localStorage.getItem("token")}`,
