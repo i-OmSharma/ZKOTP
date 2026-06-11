@@ -22,6 +22,7 @@ app.use(
 
 app.use(express.json());
 
+app.get("/health", (_, res) => res.json({ status: "ok" }));
 app.use("/api/v1", userRoutes);
 app.use("/api/admin", adminRoutes);
 
